@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
 """
-PyQt6 时间戳转换工具
+MyTool - PyQt6 常用开发小工具集
 功能：
-- 时间戳 -> 日期字符串（默认东八区 UTC+8，支持自动识别 s/ms/µs/ns 与十六进制）
-- 日期字符串 -> 时间戳（秒 / 毫秒 / 十六进制）
-- 顶部实时时钟与一键复制 / 填入
-- 批量多行时间戳转换
+1. 时间戳转换
+   - 时间戳 -> 日期字符串（默认东八区 UTC+8，支持自动识别 s/ms/µs/ns 与十六进制）
+   - 日期字符串 -> 时间戳（秒 / 毫秒 / 十六进制）
+   - 顶部实时时钟与一键复制 / 填入
+   - 批量多行时间戳转换
+2. JSON 工具
+   - JSON 格式化（可选缩进、按 Key 排序、保留中文）
+   - JSON 最小化（压缩去除空白）
+   - 语法高亮、合法性校验与错误行列定位、支持撤销 (Cmd/Ctrl+Z)
 """
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QFont, QFontDatabase
+from PyQt6.QtCore import QRegularExpression, Qt, QTimer
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QFontDatabase,
+    QPalette,
+    QSyntaxHighlighter,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -79,6 +94,12 @@ UNIT_OPTIONS = [
     ("纳秒 (ns)", "ns"),
 ]
 
+JSON_INDENT_OPTIONS: list[tuple[str, int | str]] = [
+    ("2 空格", 2),
+    ("4 空格", 4),
+    ("Tab", "\t"),
+]
+
 
 def get_local_tz() -> timezone:
     return datetime.now().astimezone().tzinfo  # type: ignore[return-value]
@@ -93,7 +114,6 @@ def parse_timestamp_value(raw: str, unit_mode: str = "auto") -> tuple[float, str
     if not text:
         raise ValueError("请输入时间戳")
 
-    # 去除常见分隔符（逗号、下划线、空格）
     cleaned = text.replace(",", "").replace("_", "").strip()
 
     is_hex = bool(re.fullmatch(r"[+-]?0[xX][0-9a-fA-F]+", cleaned))
@@ -129,7 +149,6 @@ def format_datetime(dt: datetime, fmt: str) -> str:
     if fmt == "ISO8601":
         return dt.isoformat(timespec="seconds")
     if "%f" in fmt:
-        # 默认将 6 位微秒截断为 3 位毫秒更贴合日常习惯
         ms = f"{dt.microsecond // 1000:03d}"
         return dt.strftime(fmt.replace("%f", ms))
     return dt.strftime(fmt)
@@ -161,7 +180,6 @@ def parse_date_string(raw: str, tz: timezone) -> datetime:
     if not text:
         raise ValueError("请输入日期字符串")
 
-    # 优先尝试 ISO 8601
     iso_candidate = text.replace("Z", "+00:00").replace("z", "+00:00")
     try:
         dt = datetime.fromisoformat(iso_candidate)
@@ -194,12 +212,51 @@ def parse_date_string(raw: str, tz: timezone) -> datetime:
     raise ValueError("无法解析该日期格式，示例：2026-12-28 23:26:25")
 
 
-class TimestampConverterWindow(QMainWindow):
+class JsonSyntaxHighlighter(QSyntaxHighlighter):
+    """轻量 JSON 语法高亮（兼顾浅色与深色模式可读性）。"""
+
+    def __init__(self, document) -> None:
+        super().__init__(document)
+        self._rules: list[tuple[QRegularExpression, QTextCharFormat]] = []
+
+        # 字符串值
+        str_fmt = QTextCharFormat()
+        str_fmt.setForeground(QColor("#2e8b57"))
+        self._rules.append((QRegularExpression(r'"(?:\\.|[^"\\])*"'), str_fmt))
+
+        # 键名（覆盖前面的字符串高亮）
+        key_fmt = QTextCharFormat()
+        key_fmt.setForeground(QColor("#2b7de9"))
+        key_fmt.setFontWeight(QFont.Weight.DemiBold)
+        self._rules.append((QRegularExpression(r'"(?:\\.|[^"\\])*"(?=\s*:)'), key_fmt))
+
+        # 数字
+        num_fmt = QTextCharFormat()
+        num_fmt.setForeground(QColor("#d97706"))
+        self._rules.append(
+            (QRegularExpression(r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"), num_fmt)
+        )
+
+        # 布尔与 null
+        kw_fmt = QTextCharFormat()
+        kw_fmt.setForeground(QColor("#9333ea"))
+        kw_fmt.setFontWeight(QFont.Weight.DemiBold)
+        self._rules.append((QRegularExpression(r"\b(?:true|false|null)\b"), kw_fmt))
+
+    def highlightBlock(self, text: str) -> None:
+        for pattern, fmt in self._rules:
+            it = pattern.globalMatch(text)
+            while it.hasNext():
+                match = it.next()
+                self.setFormat(match.capturedStart(), match.capturedLength(), fmt)
+
+
+class MyToolWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("时间戳转换工具")
-        self.resize(740, 560)
-        self.setMinimumSize(620, 480)
+        self.setWindowTitle("MyTool")
+        self.resize(820, 620)
+        self.setMinimumSize(680, 520)
 
         self._clock_paused = False
         self._mono_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
@@ -219,23 +276,35 @@ class TimestampConverterWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(16, 14, 16, 14)
-        root_layout.setSpacing(12)
+        root_layout.setContentsMargins(14, 12, 14, 12)
+        root_layout.setSpacing(10)
 
-        # 1. 顶部实时时间栏
-        root_layout.addWidget(self._build_live_bar())
+        self.main_tabs = QTabWidget()
+        self.main_tabs.addTab(self._build_timestamp_module(), "时间戳转换")
+        self.main_tabs.addTab(self._build_json_module(), "JSON 工具")
+        root_layout.addWidget(self.main_tabs, stretch=1)
 
-        # 2. 全局时区与输出格式设置栏
-        root_layout.addWidget(self._build_settings_bar())
+        self.statusBar().showMessage("就绪 · 默认时区：东八区 (UTC+08:00)")
 
-        # 3. 主功能标签页（单条转换 / 批量转换）
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_single_tab(), "实时转换")
-        self.tabs.addTab(self._build_batch_tab(), "批量转换")
-        root_layout.addWidget(self.tabs, stretch=1)
+    # =========================================================================
+    # 模块 1：时间戳转换
+    # =========================================================================
 
-        # 底部状态栏
-        self.statusBar().showMessage("默认时区：东八区 (UTC+08:00)")
+    def _build_timestamp_module(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(12)
+
+        layout.addWidget(self._build_live_bar())
+        layout.addWidget(self._build_settings_bar())
+
+        self.ts_tabs = QTabWidget()
+        self.ts_tabs.addTab(self._build_single_tab(), "实时转换")
+        self.ts_tabs.addTab(self._build_batch_tab(), "批量转换")
+        layout.addWidget(self.ts_tabs, stretch=1)
+
+        return page
 
     def _build_live_bar(self) -> QFrame:
         frame = QFrame()
@@ -340,7 +409,6 @@ class TimestampConverterWindow(QMainWindow):
 
         ts_layout.addLayout(input_row)
 
-        # 主结果展示行
         result_row = QHBoxLayout()
         self.date_output = QLineEdit()
         self.date_output.setObjectName("primaryOutput")
@@ -359,7 +427,6 @@ class TimestampConverterWindow(QMainWindow):
 
         ts_layout.addLayout(result_row)
 
-        # 辅助信息行（识别单位 / 星期 / UTC / 相对时间 / Hex）
         self.ts_meta_label = QLabel("")
         self.ts_meta_label.setObjectName("metaLabel")
         self.ts_meta_label.setWordWrap(True)
@@ -459,10 +526,196 @@ class TimestampConverterWindow(QMainWindow):
 
         splitter.addWidget(self.batch_input)
         splitter.addWidget(self.batch_output)
-        splitter.setSizes([320, 380])
+        splitter.setSizes([340, 420])
         layout.addWidget(splitter, stretch=1)
 
         return tab
+
+    # =========================================================================
+    # 模块 2：JSON 工具（格式化 / 最小化）
+    # =========================================================================
+
+    def _build_json_module(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        # 第一行：主操作按钮 + 选项
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+
+        btn_format = QPushButton("格式化")
+        btn_format.setObjectName("primaryButton")
+        btn_format.clicked.connect(self._format_json)
+        toolbar.addWidget(btn_format)
+
+        btn_minify = QPushButton("最小化")
+        btn_minify.setObjectName("primaryButton")
+        btn_minify.clicked.connect(self._minify_json)
+        toolbar.addWidget(btn_minify)
+
+        toolbar.addSpacing(6)
+        toolbar.addWidget(QLabel("缩进:"))
+        self.json_indent_combo = QComboBox()
+        for label, val in JSON_INDENT_OPTIONS:
+            self.json_indent_combo.addItem(label, val)
+        self.json_indent_combo.setCurrentIndex(0)  # 默认 2 空格
+        toolbar.addWidget(self.json_indent_combo)
+
+        self.json_sort_keys_cb = QCheckBox("按 Key 排序")
+        toolbar.addWidget(self.json_sort_keys_cb)
+
+        self.json_keep_cn_cb = QCheckBox("保留中文")
+        self.json_keep_cn_cb.setChecked(True)
+        toolbar.addWidget(self.json_keep_cn_cb)
+
+        toolbar.addStretch(1)
+
+        btn_paste = QPushButton("粘贴")
+        btn_paste.clicked.connect(self._paste_json)
+        toolbar.addWidget(btn_paste)
+
+        btn_copy = QPushButton("复制")
+        btn_copy.clicked.connect(lambda: self._copy_text(self.json_editor.toPlainText(), "JSON 内容"))
+        toolbar.addWidget(btn_copy)
+
+        btn_clear = QPushButton("清空")
+        btn_clear.clicked.connect(self._clear_json)
+        toolbar.addWidget(btn_clear)
+
+        layout.addLayout(toolbar)
+
+        # 主 JSON 编辑区
+        self.json_editor = QPlainTextEdit()
+        self.json_editor.setFont(self._mono_font)
+        self.json_editor.setTabStopDistance(28)
+        self.json_editor.setPlaceholderText(
+            '粘贴或输入 JSON 文本，点击上方「格式化」或「最小化」...\n\n示例：\n{"name":"MyTool","version":1,"tags":["timestamp","json"]}'
+        )
+        self.json_editor.textChanged.connect(self._update_json_stats)
+        self._json_highlighter = JsonSyntaxHighlighter(self.json_editor.document())
+        layout.addWidget(self.json_editor, stretch=1)
+
+        # 底部状态与统计栏
+        info_row = QHBoxLayout()
+        self.json_status_label = QLabel("输入 JSON 后点击「格式化」或「最小化」")
+        self.json_status_label.setObjectName("metaLabel")
+        self.json_status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        info_row.addWidget(self.json_status_label, stretch=1)
+
+        self.json_stats_label = QLabel("0 字符 · 0 B")
+        self.json_stats_label.setObjectName("mutedText")
+        self.json_stats_label.setFont(self._mono_font)
+        info_row.addWidget(self.json_stats_label)
+
+        layout.addLayout(info_row)
+        return page
+
+    def _replace_json_editor_text(self, new_text: str) -> None:
+        """通过 QTextCursor 替换全文，保留 Cmd/Ctrl+Z 撤销历史。"""
+        cursor = self.json_editor.textCursor()
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.insertText(new_text)
+        cursor.endEditBlock()
+        cursor.movePosition(QTextCursor.MoveOperation.Start)
+        self.json_editor.setTextCursor(cursor)
+
+    def _jump_to_json_error(self, lineno: int, colno: int) -> None:
+        block = self.json_editor.document().findBlockByNumber(max(0, lineno - 1))
+        if block.isValid():
+            pos = block.position() + max(0, min(colno - 1, block.length() - 1))
+            cursor = self.json_editor.textCursor()
+            cursor.setPosition(pos)
+            self.json_editor.setTextCursor(cursor)
+            self.json_editor.centerCursor()
+            self.json_editor.setFocus()
+
+    def _parse_json_editor(self) -> object | None:
+        raw = self.json_editor.toPlainText().strip()
+        if not raw:
+            self.json_status_label.setStyleSheet("")
+            self.json_status_label.setText("请输入 JSON 内容")
+            return None
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            self.json_status_label.setStyleSheet("color: #d93025;")
+            self.json_status_label.setText(
+                f"JSON 语法错误 (第 {exc.lineno} 行, 第 {exc.colno} 列): {exc.msg}"
+            )
+            self._jump_to_json_error(exc.lineno, exc.colno)
+            return None
+
+    def _format_json(self) -> None:
+        obj = self._parse_json_editor()
+        if obj is None:
+            return
+        indent = self.json_indent_combo.currentData()
+        sort_keys = self.json_sort_keys_cb.isChecked()
+        ensure_ascii = not self.json_keep_cn_cb.isChecked()
+        formatted = json.dumps(
+            obj,
+            indent=indent,
+            sort_keys=sort_keys,
+            ensure_ascii=ensure_ascii,
+        )
+        self._replace_json_editor_text(formatted)
+        self.json_status_label.setStyleSheet("color: #1e8e3e;")
+        self.json_status_label.setText("✓ 格式化完成")
+        self.statusBar().showMessage("JSON 已格式化", 2000)
+
+    def _minify_json(self) -> None:
+        obj = self._parse_json_editor()
+        if obj is None:
+            return
+        sort_keys = self.json_sort_keys_cb.isChecked()
+        ensure_ascii = not self.json_keep_cn_cb.isChecked()
+        before_bytes = len(self.json_editor.toPlainText().encode("utf-8"))
+        minified = json.dumps(
+            obj,
+            separators=(",", ":"),
+            sort_keys=sort_keys,
+            ensure_ascii=ensure_ascii,
+        )
+        self._replace_json_editor_text(minified)
+        after_bytes = len(minified.encode("utf-8"))
+        saved = before_bytes - after_bytes
+        self.json_status_label.setStyleSheet("color: #1e8e3e;")
+        if saved > 0:
+            self.json_status_label.setText(f"✓ 最小化完成（减少 {saved} B）")
+        else:
+            self.json_status_label.setText("✓ 最小化完成")
+        self.statusBar().showMessage("JSON 已最小化", 2000)
+
+    def _paste_json(self) -> None:
+        clip = QApplication.clipboard()
+        if clip is not None:
+            text = clip.text()
+            if text:
+                self._replace_json_editor_text(text)
+                self.json_status_label.setStyleSheet("")
+                self.json_status_label.setText("已粘贴，点击「格式化」或「最小化」处理")
+
+    def _clear_json(self) -> None:
+        self.json_editor.clear()
+        self.json_status_label.setStyleSheet("")
+        self.json_status_label.setText("已清空")
+
+    def _update_json_stats(self) -> None:
+        text = self.json_editor.toPlainText()
+        chars = len(text)
+        byte_len = len(text.encode("utf-8"))
+        if byte_len >= 1024:
+            size_str = f"{byte_len / 1024:.2f} KB"
+        else:
+            size_str = f"{byte_len} B"
+        self.json_stats_label.setText(f"{chars} 字符 · {size_str}")
+
+    # =========================================================================
+    # 时间戳转换逻辑与公共方法
+    # =========================================================================
 
     def _make_readonly_field(self) -> QLineEdit:
         edit = QLineEdit()
@@ -614,46 +867,112 @@ class TimestampConverterWindow(QMainWindow):
         clip = QApplication.clipboard()
         if clip is not None:
             clip.setText(text)
-            self.statusBar().showMessage(f"已复制{label}: {text[:60]}", 2500)
+            preview = text.replace("\n", " ")[:60]
+            self.statusBar().showMessage(f"已复制{label}: {preview}", 2500)
 
     def _apply_styles(self) -> None:
+        is_dark = self.palette().color(QPalette.ColorRole.Window).lightness() < 128
+        if is_dark:
+            muted = "#9ca3af"
+            btn_bg = "#3a3a3c"
+            btn_fg = "#f2f2f7"
+            btn_border = "#5a5a5e"
+            btn_hover_bg = "#48484a"
+            btn_hover_border = "#7c7c80"
+            btn_pressed_bg = "#2c2c2e"
+            btn_checked_bg = "#5c4310"
+            btn_checked_border = "#d97706"
+            btn_checked_fg = "#fde68a"
+            primary_bg = "#0a84ff"
+            primary_border = "#3399ff"
+            primary_hover = "#2693ff"
+            primary_pressed = "#0066d6"
+            out_bg = "#262629"
+            out_border = "#4a4a4e"
+        else:
+            muted = "#57606a"
+            btn_bg = "#ffffff"
+            btn_fg = "#1f2328"
+            btn_border = "#c5ccd6"
+            btn_hover_bg = "#f3f5f8"
+            btn_hover_border = "#8c959f"
+            btn_pressed_bg = "#e5e9f0"
+            btn_checked_bg = "#fff3cd"
+            btn_checked_border = "#d97706"
+            btn_checked_fg = "#92400e"
+            primary_bg = "#007aff"
+            primary_border = "#0066d6"
+            primary_hover = "#0066d6"
+            primary_pressed = "#0051a8"
+            out_bg = "#f8fafc"
+            out_border = "#cbd5e1"
+
         self.setStyleSheet(
-            """
-            QFrame#liveBar {
+            f"""
+            QFrame#liveBar {{
                 background-color: rgba(128, 128, 128, 0.10);
-                border: 1px solid rgba(128, 128, 128, 0.22);
+                border: 1px solid rgba(128, 128, 128, 0.24);
                 border-radius: 8px;
-            }
-            QLabel#liveTitle {
+            }}
+            QLabel#liveTitle {{
                 font-weight: 600;
-            }
-            QLabel#mutedText, QLabel#metaLabel {
-                color: #666666;
+            }}
+            QLabel#mutedText, QLabel#metaLabel {{
+                color: {muted};
                 font-size: 12px;
-            }
-            QLabel#errorLabel {
+            }}
+            QLabel#errorLabel {{
                 color: #d93025;
                 font-size: 12px;
-            }
-            QLineEdit#primaryOutput {
+            }}
+            QLineEdit#primaryOutput {{
+                background-color: {out_bg};
+                border: 1px solid {out_border};
                 padding: 8px 10px;
                 border-radius: 6px;
-            }
-            QPushButton {
+            }}
+            QPushButton {{
+                background-color: {btn_bg};
+                color: {btn_fg};
+                border: 1px solid {btn_border};
+                border-radius: 6px;
                 padding: 5px 12px;
-                border-radius: 5px;
-            }
-            QPushButton#primaryButton {
+                min-height: 18px;
+            }}
+            QPushButton:hover {{
+                background-color: {btn_hover_bg};
+                border-color: {btn_hover_border};
+            }}
+            QPushButton:pressed {{
+                background-color: {btn_pressed_bg};
+            }}
+            QPushButton:checked {{
+                background-color: {btn_checked_bg};
+                border-color: {btn_checked_border};
+                color: {btn_checked_fg};
+            }}
+            QPushButton#primaryButton {{
+                background-color: {primary_bg};
+                color: #ffffff;
+                border: 1px solid {primary_border};
                 font-weight: 600;
-            }
+            }}
+            QPushButton#primaryButton:hover {{
+                background-color: {primary_hover};
+                border-color: {primary_hover};
+            }}
+            QPushButton#primaryButton:pressed {{
+                background-color: {primary_pressed};
+                border-color: {primary_pressed};
+            }}
             """
         )
 
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("TimestampConverter")
-    win = TimestampConverterWindow()
+    app.setApplicationName("MyTool")
+    win = MyToolWindow()
     win.show()
     return app.exec()
 

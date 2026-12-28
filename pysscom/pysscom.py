@@ -33,8 +33,8 @@ except ImportError:
     _MISSING.append("pyserial")
 
 try:
-    from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
-    from PyQt6.QtGui import QAction, QFont, QKeySequence, QTextCursor
+    from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal, QObject
+    from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence, QTextCursor
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -46,9 +46,11 @@ try:
         QLineEdit,
         QMainWindow,
         QMessageBox,
+        QGridLayout,
         QPlainTextEdit,
         QPushButton,
         QScrollArea,
+        QSizePolicy,
         QSpinBox,
         QSplitter,
         QStackedWidget,
@@ -71,6 +73,32 @@ if _MISSING:
 
 
 CONFIG_PATH = Path.home() / ".pysscom_config.json"
+APP_BASE_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+LOG_DIR = APP_BASE_DIR / "logs"
+
+# 针对 macOS 浅色/深色模式优化的高对比度按钮样式
+BTN_PRIMARY_STYLE = (
+    "QPushButton { background-color: #0A84FF; color: #FFFFFF; font-weight: 600; "
+    "border: 1px solid #0066CC; border-radius: 6px; padding: 4px 14px; }"
+    "QPushButton:hover { background-color: #2B95FF; }"
+    "QPushButton:pressed { background-color: #0060DF; }"
+)
+BTN_DANGER_STYLE = (
+    "QPushButton { background-color: #DC3545; color: #FFFFFF; font-weight: 600; "
+    "border: 1px solid #B02A37; border-radius: 6px; padding: 4px 14px; }"
+    "QPushButton:hover { background-color: #E34D5B; }"
+    "QPushButton:pressed { background-color: #B02A37; }"
+)
+BTN_SEND_STYLE = (
+    "QPushButton { background-color: #1F883D; color: #FFFFFF; font-weight: 600; "
+    "border: 1px solid #186F31; border-radius: 6px; padding: 4px 10px; }"
+    "QPushButton:hover { background-color: #26A149; }"
+    "QPushButton:pressed { background-color: #16622B; }"
+)
 
 BAUD_RATES = [
     "300", "1200", "2400", "4800", "9600", "14400", "19200", "38400",
@@ -751,38 +779,43 @@ class PySSCOMWindow(QMainWindow):
 
         # 顶部模式与连接栏
         top_box = QGroupBox("连接配置")
+        top_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         top_layout = QHBoxLayout(top_box)
-        top_layout.setContentsMargins(8, 6, 8, 6)
-        top_layout.setSpacing(8)
+        top_layout.setContentsMargins(10, 14, 10, 10)
+        top_layout.setSpacing(10)
 
         self.combo_mode = QComboBox()
         self.combo_mode.addItems(["串口 (Serial)", "TCP Client", "TCP Server"])
         self.combo_mode.setMinimumWidth(120)
 
-        self.btn_toggle_conn = QPushButton("打开 / 连接")
-        self.btn_toggle_conn.setMinimumWidth(110)
-        self.btn_toggle_conn.setFixedHeight(32)
-        self.btn_toggle_conn.setStyleSheet(
-            "QPushButton { font-weight: 600; border-radius: 6px; padding: 4px 12px; }"
-        )
+        self.btn_toggle_conn = QPushButton("打开串口")
+        self.btn_toggle_conn.setMinimumWidth(116)
+        self.btn_toggle_conn.setFixedHeight(36)
+        self.btn_toggle_conn.setStyleSheet(BTN_PRIMARY_STYLE)
 
         self.mode_stack = QStackedWidget()
+        self.mode_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.mode_stack.setMinimumHeight(104)
         self.mode_stack.addWidget(self._build_serial_panel())
         self.mode_stack.addWidget(self._build_tcp_client_panel())
         self.mode_stack.addWidget(self._build_tcp_server_panel())
 
         mode_col = QVBoxLayout()
+        mode_col.setSpacing(6)
         mode_col.addWidget(QLabel("通信模式:"))
         mode_col.addWidget(self.combo_mode)
+        mode_col.addSpacing(4)
+        mode_col.addWidget(self.btn_toggle_conn)
         mode_col.addStretch(1)
 
+        top_layout.setSpacing(14)
         top_layout.addLayout(mode_col)
-        top_layout.addWidget(self.mode_stack, 1)
-        top_layout.addWidget(self.btn_toggle_conn, 0, Qt.AlignmentFlag.AlignVCenter)
+        top_layout.addWidget(self.mode_stack, 0, Qt.AlignmentFlag.AlignTop)
+        top_layout.addStretch(1)
         root_layout.addWidget(top_box)
 
         # 中部主分割区域：左侧收发，右侧多条发送
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
 
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
@@ -792,13 +825,14 @@ class PySSCOMWindow(QMainWindow):
         left_layout.addWidget(self._build_receive_group(), 3)
         left_layout.addWidget(self._build_send_group(), 1)
 
-        splitter.addWidget(left_widget)
-        splitter.addWidget(self._build_quick_cmd_panel())
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([850, 360])
+        self.quick_cmd_panel = self._build_quick_cmd_panel()
+        self.main_splitter.addWidget(left_widget)
+        self.main_splitter.addWidget(self.quick_cmd_panel)
+        self.main_splitter.setStretchFactor(0, 3)
+        self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setSizes([850, 360])
 
-        root_layout.addWidget(splitter, 1)
+        root_layout.addWidget(self.main_splitter, 1)
 
         # 状态栏
         status = QStatusBar()
@@ -809,7 +843,6 @@ class PySSCOMWindow(QMainWindow):
         self.lbl_tx = QLabel("TX: 0 B")
         self.lbl_clients = QLabel("")
         self.btn_reset_cnt = QPushButton("清零计数")
-        self.btn_reset_cnt.setMaximumHeight(22)
         self.btn_reset_cnt.clicked.connect(self._reset_counters)
 
         status.addWidget(self.lbl_conn_state)
@@ -822,61 +855,84 @@ class PySSCOMWindow(QMainWindow):
 
     def _build_serial_panel(self) -> QWidget:
         w = QWidget()
-        grid = QVBoxLayout(w)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(4)
+        w.setMinimumHeight(104)
+        layout = QGridLayout(w)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setHorizontalSpacing(8)
+        layout.setVerticalSpacing(8)
 
+        # 第 1 行：端口选择
         row1 = QHBoxLayout()
         row1.setSpacing(6)
-        row1.addWidget(QLabel("端口:"))
         self.combo_port = QComboBox()
-        self.combo_port.setMinimumWidth(260)
+        self.combo_port.setFixedWidth(220)
+        self.combo_port.setFixedHeight(28)
+        self.combo_port.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_refresh_port = QPushButton("刷新")
-        self.btn_refresh_port.setFixedWidth(56)
         self.chk_show_tty = QCheckBox("显示 tty.*")
         self.chk_show_tty.setToolTip("macOS 默认仅显示推荐的 /dev/cu.* 设备")
-
-        row1.addWidget(self.combo_port, 1)
+        row1.addWidget(self.combo_port)
         row1.addWidget(self.btn_refresh_port)
         row1.addWidget(self.chk_show_tty)
+        row1.addStretch(1)
+        layout.addWidget(QLabel("端口:"), 0, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(row1, 0, 1, 1, 7)
 
-        row2 = QHBoxLayout()
-        row2.setSpacing(6)
-        row2.addWidget(QLabel("波特率:"))
+        # 第 2 行：波特率 / 校验方式 / 数据位 / 停止位
         self.combo_baud = QComboBox()
         self.combo_baud.setEditable(True)
         self.combo_baud.addItems(BAUD_RATES)
         self.combo_baud.setCurrentText("115200")
-        self.combo_baud.setFixedWidth(96)
+        self.combo_baud.setMinimumWidth(112)
+        self.combo_baud.setFixedHeight(28)
 
-        row2.addWidget(QLabel("数据位:"))
-        self.combo_databits = QComboBox()
-        self.combo_databits.addItems(["8", "7", "6", "5"])
-        self.combo_databits.setFixedWidth(54)
-
-        row2.addWidget(QLabel("校验:"))
         self.combo_parity = QComboBox()
         self.combo_parity.addItems(list(PARITY_MAP.keys()))
-        self.combo_parity.setFixedWidth(96)
+        self.combo_parity.setMinimumWidth(124)
+        self.combo_parity.setFixedHeight(28)
 
-        row2.addWidget(QLabel("停止位:"))
+        self.combo_databits = QComboBox()
+        self.combo_databits.addItems(["8", "7", "6", "5"])
+        self.combo_databits.setMinimumWidth(62)
+        self.combo_databits.setFixedHeight(28)
+
         self.combo_stopbits = QComboBox()
         self.combo_stopbits.addItems(list(STOPBITS_MAP.keys()))
-        self.combo_stopbits.setFixedWidth(56)
+        self.combo_stopbits.setMinimumWidth(62)
+        self.combo_stopbits.setFixedHeight(28)
 
-        row2.addWidget(QLabel("流控:"))
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        row2.addWidget(self.combo_baud)
+        row2.addSpacing(8)
+        row2.addWidget(QLabel("校验方式:"))
+        row2.addWidget(self.combo_parity)
+        row2.addSpacing(8)
+        row2.addWidget(QLabel("数据位:"))
+        row2.addWidget(self.combo_databits)
+        row2.addSpacing(8)
+        row2.addWidget(QLabel("停止位:"))
+        row2.addWidget(self.combo_stopbits)
+        row2.addStretch(1)
+        layout.addWidget(QLabel("波特率:"), 1, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(row2, 1, 1, 1, 7)
+
+        # 第 3 行：流控与 DTR/RTS
+        row3 = QHBoxLayout()
+        row3.setSpacing(12)
         self.combo_flow = QComboBox()
         self.combo_flow.addItems(["无", "RTS/CTS", "XON/XOFF"])
-        self.combo_flow.setFixedWidth(90)
-
+        self.combo_flow.setMinimumWidth(112)
+        self.combo_flow.setFixedHeight(28)
         self.chk_dtr = QCheckBox("DTR")
         self.chk_rts = QCheckBox("RTS")
-        row2.addWidget(self.chk_dtr)
-        row2.addWidget(self.chk_rts)
-        row2.addStretch(1)
+        row3.addWidget(self.combo_flow)
+        row3.addWidget(self.chk_dtr)
+        row3.addWidget(self.chk_rts)
+        row3.addStretch(1)
+        layout.addWidget(QLabel("流控:"), 2, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(row3, 2, 1, 1, 7)
 
-        grid.addLayout(row1)
-        grid.addLayout(row2)
         return w
 
     def _build_tcp_client_panel(self) -> QWidget:
@@ -968,11 +1024,19 @@ class PySSCOMWindow(QMainWindow):
         self.edit_search.setMaximumWidth(140)
         self.btn_find = QPushButton("查找")
         self.btn_find.setFixedWidth(48)
+        self.chk_auto_log = QCheckBox("自动日志")
+        self.chk_auto_log.setChecked(True)
+        self.chk_auto_log.setToolTip(f"自动将收发内容按天保存到 {LOG_DIR}/log-YYYY-MM-DD.txt")
+        self.btn_open_log_dir = QPushButton("日志目录")
+        self.btn_open_log_dir.setFixedWidth(68)
+        self.btn_open_log_dir.setToolTip(f"打开日志目录: {LOG_DIR}")
         self.btn_save_log = QPushButton("保存")
         self.btn_save_log.setFixedWidth(48)
         self.btn_clear_rx = QPushButton("清空")
         self.btn_clear_rx.setFixedWidth(48)
 
+        bar.addWidget(self.chk_auto_log)
+        bar.addWidget(self.btn_open_log_dir)
         bar.addWidget(self.edit_search)
         bar.addWidget(self.btn_find)
         bar.addWidget(self.btn_save_log)
@@ -1021,6 +1085,9 @@ class PySSCOMWindow(QMainWindow):
         opt_bar.addWidget(self.chk_timed_send)
         opt_bar.addWidget(self.spin_send_interval)
         opt_bar.addStretch(1)
+        self.btn_toggle_quick = QPushButton("隐藏快捷发送")
+        self.btn_toggle_quick.setToolTip("显示或隐藏右侧多条快捷发送面板 (Cmd+E)")
+        opt_bar.addWidget(self.btn_toggle_quick)
 
         # 第二行：校验 / CRC 附加控制栏（参考 SSCOM）
         ck_bar = QHBoxLayout()
@@ -1065,7 +1132,7 @@ class PySSCOMWindow(QMainWindow):
         btn_col = QVBoxLayout()
         self.btn_send = QPushButton("发送")
         self.btn_send.setFixedSize(88, 44)
-        self.btn_send.setStyleSheet("QPushButton { font-weight: 600; border-radius: 6px; }")
+        self.btn_send.setStyleSheet(BTN_SEND_STYLE)
         self.btn_clear_tx = QPushButton("清空发送")
         self.btn_clear_tx.setFixedWidth(88)
         btn_col.addWidget(self.btn_send)
@@ -1158,6 +1225,11 @@ class PySSCOMWindow(QMainWindow):
         act_find.triggered.connect(self.edit_search.setFocus)
         edit_menu.addAction(act_find)
 
+        act_toggle_quick = QAction("显示/隐藏多条快捷发送", self)
+        act_toggle_quick.setShortcut(QKeySequence("Ctrl+E"))
+        act_toggle_quick.triggered.connect(self._toggle_quick_panel)
+        edit_menu.addAction(act_toggle_quick)
+
     def _connect_signals(self) -> None:
         self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
         self.btn_refresh_port.clicked.connect(self.refresh_serial_ports)
@@ -1172,6 +1244,7 @@ class PySSCOMWindow(QMainWindow):
         self.btn_clear_tx.clicked.connect(self.txt_tx.clear)
         self.btn_clear_rx.clicked.connect(self.txt_rx.clear)
         self.btn_save_log.clicked.connect(self._save_log)
+        self.btn_open_log_dir.clicked.connect(self._open_log_dir)
         self.btn_find.clicked.connect(self._find_next)
         self.edit_search.returnPressed.connect(self._find_next)
 
@@ -1190,6 +1263,7 @@ class PySSCOMWindow(QMainWindow):
         self.spin_loop_interval.valueChanged.connect(
             lambda v: self._loop_send_timer.setInterval(v) if self._loop_send_timer.isActive() else None
         )
+        self.btn_toggle_quick.clicked.connect(self._toggle_quick_panel)
         self.btn_add_cmd.clicked.connect(lambda: self._add_cmd_row(QuickCmd()))
         self.btn_import_cmds.clicked.connect(self._import_commands)
         self.btn_export_cmds.clicked.connect(self._export_commands)
@@ -1223,6 +1297,7 @@ class PySSCOMWindow(QMainWindow):
             self.btn_toggle_conn.setText("断开连接" if connected else "连接服务器")
         else:
             self.btn_toggle_conn.setText("停止监听" if connected else "启动监听")
+        self.btn_toggle_conn.setStyleSheet(BTN_DANGER_STYLE if connected else BTN_PRIMARY_STYLE)
 
     def refresh_serial_ports(self) -> None:
         prev = self.combo_port.currentData()
@@ -1315,9 +1390,6 @@ class PySSCOMWindow(QMainWindow):
     def _on_data_received(self, data: bytes, source: str) -> None:
         self.rx_bytes += len(data)
         self.lbl_rx.setText(f"RX: {self.rx_bytes} B")
-        if self.chk_pause.isChecked():
-            return
-
         timeout_ms = self.spin_frame_timeout.value()
         if timeout_ms <= 0:
             self._render_packet(data, "RX", source)
@@ -1353,8 +1425,31 @@ class PySSCOMWindow(QMainWindow):
             self.txt_rx.setTextCursor(cursor)
             self.txt_rx.ensureCursorVisible()
 
-    def _render_packet(self, data: bytes, direction: str, source: str = "") -> None:
+    def _write_daily_log(self, line: str) -> None:
+        if not self.chk_auto_log.isChecked():
+            return
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            log_path = LOG_DIR / f"log-{datetime.now().strftime('%Y-%m-%d')}.txt"
+            text = line if line.endswith("\n") else line + "\n"
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as e:
+            self.statusBar().showMessage(f"写入日志失败: {e}", 4000)
+
+    def _open_log_dir(self) -> None:
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_DIR)))
+        except OSError as e:
+            QMessageBox.warning(self, "无法打开日志目录", str(e))
+
+    def _render_packet(self, data: bytes, direction: str, source: str = "", show_in_ui: bool = True) -> None:
         payload = self._format_payload(data)
+        log_src = f"{direction} {source}" if (source and source != "SERIAL") else direction
+        self._write_daily_log(f"[{format_timestamp()}] [{log_src}] {payload}")
+        if not show_in_ui or self.chk_pause.isChecked():
+            return
         parts: list[str] = []
         if self.chk_timestamp.isChecked():
             parts.append(f"[{format_timestamp()}]")
@@ -1369,9 +1464,11 @@ class PySSCOMWindow(QMainWindow):
             self._append_text(payload, ensure_newline=self.chk_rx_hex.isChecked())
 
     def _append_system_log(self, text: str) -> None:
+        line = f"[{format_timestamp()}] [SYS] {text}"
+        self._write_daily_log(line)
         if self.chk_pause.isChecked():
             return
-        self._append_text(f"[{format_timestamp()}] [SYS] {text}", ensure_newline=True)
+        self._append_text(line, ensure_newline=True)
 
     # ----- 校验预览与发送逻辑 -----
     def _build_raw_payload(self, text: str, is_hex: bool, use_newline: bool = True) -> bytes:
@@ -1457,8 +1554,7 @@ class PySSCOMWindow(QMainWindow):
                 src = target
             self.tx_bytes += sent
             self.lbl_tx.setText(f"TX: {self.tx_bytes} B")
-            if self.chk_show_tx.isChecked() and not self.chk_pause.isChecked():
-                self._render_packet(data, "TX", src)
+            self._render_packet(data, "TX", src, show_in_ui=self.chk_show_tx.isChecked())
         except Exception as e:
             self._on_error(str(e))
             if self._timed_send_timer.isActive():
@@ -1488,6 +1584,16 @@ class PySSCOMWindow(QMainWindow):
     def _update_timed_send_interval(self, ms: int) -> None:
         if self._timed_send_timer.isActive():
             self._timed_send_timer.setInterval(ms)
+
+    def _set_quick_panel_visible(self, visible: bool) -> None:
+        self.quick_cmd_panel.setVisible(visible)
+        self.btn_toggle_quick.setText("隐藏快捷发送" if visible else "显示快捷发送")
+        if visible:
+            total = max(self.main_splitter.width(), 1000)
+            self.main_splitter.setSizes([int(total * 0.7), int(total * 0.3)])
+
+    def _toggle_quick_panel(self) -> None:
+        self._set_quick_panel_visible(not self.quick_cmd_panel.isVisible())
 
     # ----- 多条快捷发送 -----
     def _reindex_cmd_rows(self) -> None:
@@ -1588,6 +1694,7 @@ class PySSCOMWindow(QMainWindow):
             "rx_hex": self.chk_rx_hex.isChecked(),
             "timestamp": self.chk_timestamp.isChecked(),
             "show_tx": self.chk_show_tx.isChecked(),
+            "auto_log": self.chk_auto_log.isChecked(),
             "frame_timeout": self.spin_frame_timeout.value(),
             "tx_hex": self.chk_tx_hex.isChecked(),
             "newline": self.combo_newline.currentText(),
@@ -1597,6 +1704,7 @@ class PySSCOMWindow(QMainWindow):
             "encoding": self.combo_encoding.currentText(),
             "send_interval": self.spin_send_interval.value(),
             "loop_interval": self.spin_loop_interval.value(),
+            "show_quick_panel": self.quick_cmd_panel.isVisible(),
             "main_tx": self.txt_tx.toPlainText(),
             "commands": [asdict(r.to_model()) for r in self._cmd_rows],
         }
@@ -1648,6 +1756,7 @@ class PySSCOMWindow(QMainWindow):
         self.chk_rx_hex.setChecked(bool(cfg.get("rx_hex", False)))
         self.chk_timestamp.setChecked(bool(cfg.get("timestamp", True)))
         self.chk_show_tx.setChecked(bool(cfg.get("show_tx", True)))
+        self.chk_auto_log.setChecked(bool(cfg.get("auto_log", True)))
         self.spin_frame_timeout.setValue(int(cfg.get("frame_timeout", 20)))
         self.chk_tx_hex.setChecked(bool(cfg.get("tx_hex", False)))
         self.combo_newline.setCurrentText(str(cfg.get("newline", "无")))
@@ -1658,6 +1767,7 @@ class PySSCOMWindow(QMainWindow):
         self.spin_send_interval.setValue(int(cfg.get("send_interval", 1000)))
         self.spin_loop_interval.setValue(int(cfg.get("loop_interval", 1000)))
         self.txt_tx.setPlainText(str(cfg.get("main_tx", "")))
+        self._set_quick_panel_visible(bool(cfg.get("show_quick_panel", True)))
         cmds = cfg.get("commands") or self._default_commands()
         self._apply_commands(cmds)
 
@@ -1709,10 +1819,23 @@ class PySSCOMWindow(QMainWindow):
         super().closeEvent(event)
 
 
+def get_resource_path(filename: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / filename
+
+
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("PySSCOM")
+
+    icon_path = get_resource_path("icon.png")
+    icon = QIcon(str(icon_path)) if icon_path.exists() else None
+    if icon is not None:
+        app.setWindowIcon(icon)
+
     win = PySSCOMWindow()
+    if icon is not None:
+        win.setWindowIcon(icon)
     win.show()
     sys.exit(app.exec())
 

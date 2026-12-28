@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import struct
 import sys
 import threading
 import time
@@ -33,15 +34,17 @@ except ImportError:
     _MISSING.append("pyserial")
 
 try:
-    from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal, QObject
-    from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence, QTextCursor
+    from PyQt6.QtCore import QByteArray, Qt, QTimer, QUrl, pyqtSignal, QObject
+    from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QTextCharFormat, QTextCursor, QTextDocument
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
         QComboBox,
+        QDialog,
         QFileDialog,
         QGroupBox,
         QHBoxLayout,
+        QHeaderView,
         QLabel,
         QLineEdit,
         QMainWindow,
@@ -55,6 +58,8 @@ try:
         QSplitter,
         QStackedWidget,
         QStatusBar,
+        QTableWidget,
+        QTableWidgetItem,
         QTextEdit,
         QVBoxLayout,
         QWidget,
@@ -71,6 +76,11 @@ if _MISSING:
     )
     sys.exit(1)
 
+
+VERSION_MAJOR = 0
+VERSION_MINOR = 5
+VERSION_DATE = "261227"  # yymmdd
+APP_VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}.{VERSION_DATE}"
 
 CONFIG_PATH = Path.home() / ".pysscom_config.json"
 APP_BASE_DIR = (
@@ -250,8 +260,405 @@ def parse_hex_string(text: str) -> bytes:
     return bytes.fromhex(cleaned)
 
 
+def extract_log_line_frame(line: str) -> tuple[Optional[str], str, bytes]:
+    """从接收区单行文本提取可选时间戳、方向(RX/TX)及 HEX 字节帧。"""
+    s = line.strip()
+    if not s:
+        raise ValueError("选中内容为空")
+    ts: Optional[str] = None
+    direction = "RX"
+
+    m_ts = re.match(r"^\[(\d{2}:\d{2}:\d{2}(?:\.\d+)?)\]\s*", s)
+    if m_ts:
+        ts = m_ts.group(1)
+        s = s[m_ts.end():]
+
+    m_dir = re.match(r"^\[(RX|TX)(?:\s+[^\]]*)?\]\s*", s, flags=re.IGNORECASE)
+    if m_dir:
+        direction = m_dir.group(1).upper()
+        s = s[m_dir.end():]
+
+    frame = parse_hex_string(s)
+    if not frame:
+        raise ValueError("未找到可解析的十六进制指令内容")
+    return ts, direction, frame
+
+
 def bytes_to_hex(data: bytes) -> str:
     return " ".join(f"{b:02X}" for b in data)
+
+
+MODBUS_FC_NAMES = {
+    0x01: "读线圈",
+    0x02: "读离散输入",
+    0x03: "读保持寄存器",
+    0x04: "读输入寄存器",
+    0x05: "写单个线圈",
+    0x06: "写单个寄存器",
+    0x0F: "写多个线圈",
+    0x10: "写多个寄存器",
+}
+
+MODBUS_EXC_NAMES = {
+    0x01: "非法功能码",
+    0x02: "非法数据地址",
+    0x03: "非法数据值",
+    0x04: "从站设备故障",
+    0x05: "确认",
+    0x06: "从站设备忙",
+    0x0A: "网关路径不可用",
+    0x0B: "网关目标设备无响应",
+}
+
+
+MODBUS_DATA_TYPES = [
+    "auto (uint16 / int16)",
+    "uint16 (AB)",
+    "uint16 (BA)",
+    "int16 (AB)",
+    "int16 (BA)",
+    "hex16",
+    "uint32 (ABCD)",
+    "uint32 (CDAB)",
+    "uint32 (BADC)",
+    "uint32 (DCBA)",
+    "int32 (ABCD)",
+    "int32 (CDAB)",
+    "int32 (BADC)",
+    "int32 (DCBA)",
+    "float32 (ABCD)",
+    "float32 (CDAB)",
+    "float32 (BADC)",
+    "float32 (DCBA)",
+    "uint64 (ABCDEFGH)",
+    "int64 (ABCDEFGH)",
+    "float64 (ABCDEFGH)",
+    "float64 (GHEFCDAB)",
+]
+
+
+def _format_u16_val(val: int) -> str:
+    if val >= 0x8000:
+        signed = val - 0x10000
+        return f"{val} ({signed}) [0x{val:04X}]"
+    return f"{val} [0x{val:04X}]"
+
+
+def _reorder_4bytes(chunk: bytes, order: str) -> bytes:
+    a, b, c, d = chunk[0], chunk[1], chunk[2], chunk[3]
+    if order == "ABCD":
+        return bytes((a, b, c, d))
+    if order == "CDAB":
+        return bytes((c, d, a, b))
+    if order == "BADC":
+        return bytes((b, a, d, c))
+    if order == "DCBA":
+        return bytes((d, c, b, a))
+    return chunk
+
+
+def _modbus_reg_rule_key(slave: int, fc: int, start: Optional[int], reg_idx: int) -> str:
+    if start is not None:
+        return f"{slave}:{fc}:{start + reg_idx}"
+    return f"{slave}:{fc}:R{reg_idx}"
+
+
+def _decode_one_value(payload: bytes, byte_offset: int, data_type: str) -> tuple[str, int, str]:
+    """从 payload[byte_offset:] 按 data_type 解码一个值，返回 (显示值, 占用寄存器数, 字节HEX)。"""
+    rem = len(payload) - byte_offset
+    if data_type in ("auto (uint16 / int16)", "uint16 (AB)", "uint16 (BA)", "int16 (AB)", "int16 (BA)", "hex16"):
+        chunk = payload[byte_offset : byte_offset + 2]
+        hex_s = bytes_to_hex(chunk)
+        if data_type == "auto (uint16 / int16)":
+            return _format_u16_val(int.from_bytes(chunk, "big")), 1, hex_s
+        if data_type == "uint16 (AB)":
+            return str(int.from_bytes(chunk, "big", signed=False)), 1, hex_s
+        if data_type == "uint16 (BA)":
+            return str(int.from_bytes(chunk, "little", signed=False)), 1, hex_s
+        if data_type == "int16 (AB)":
+            return str(int.from_bytes(chunk, "big", signed=True)), 1, hex_s
+        if data_type == "int16 (BA)":
+            return str(int.from_bytes(chunk, "little", signed=True)), 1, hex_s
+        return f"0x{int.from_bytes(chunk, 'big'):04X}", 1, hex_s
+
+    if data_type.startswith(("uint32", "int32", "float32")):
+        if rem < 4:
+            chunk = payload[byte_offset : byte_offset + 2]
+            return f"长度不足 4B (余 {rem}B)", 1, bytes_to_hex(chunk)
+        kind, order_part = data_type.split(" ", 1)
+        order = order_part.strip("()")
+        chunk = payload[byte_offset : byte_offset + 4]
+        raw4 = _reorder_4bytes(chunk, order)
+        if kind == "uint32":
+            val_s = str(struct.unpack(">I", raw4)[0])
+        elif kind == "int32":
+            val_s = str(struct.unpack(">i", raw4)[0])
+        else:
+            val_s = f"{struct.unpack('>f', raw4)[0]:.6g}"
+        return val_s, 2, bytes_to_hex(chunk)
+
+    if data_type.startswith(("uint64", "int64", "float64")):
+        if rem < 8:
+            chunk = payload[byte_offset : byte_offset + 2]
+            return f"长度不足 8B (余 {rem}B)", 1, bytes_to_hex(chunk)
+        kind, order_part = data_type.split(" ", 1)
+        order = order_part.strip("()")
+        chunk = payload[byte_offset : byte_offset + 8]
+        raw8 = chunk[::-1] if order == "GHEFCDAB" else chunk
+        if kind == "uint64":
+            val_s = str(struct.unpack(">Q", raw8)[0])
+        elif kind == "int64":
+            val_s = str(struct.unpack(">q", raw8)[0])
+        else:
+            val_s = f"{struct.unpack('>d', raw8)[0]:.10g}"
+        return val_s, 4, bytes_to_hex(chunk)
+
+    chunk = payload[byte_offset : byte_offset + 2]
+    return bytes_to_hex(chunk), 1, bytes_to_hex(chunk)
+
+
+def decode_modbus_register_items(
+    payload: bytes,
+    start_addr: Optional[int],
+    slave: int,
+    fc: int,
+    reg_dtypes: Optional[dict[str, str]] = None,
+) -> tuple[list[dict], str]:
+    """逐寄存器解码，支持每个寄存器独立指定数据类型，返回 (明细行列表, 上栏汇总文本)。"""
+    items: list[dict] = []
+    summary_parts: list[str] = []
+    rules = reg_dtypes or {}
+    total_regs = len(payload) // 2
+    idx = 0
+    while idx < total_regs:
+        rk = _modbus_reg_rule_key(slave, fc, start_addr, idx)
+        dtype = rules.get(rk, MODBUS_DATA_TYPES[0])
+        addr_short = f"[0x{start_addr + idx:04X}]" if start_addr is not None else f"R{idx}"
+        addr_full = f"0x{start_addr + idx:04X} ({start_addr + idx})" if start_addr is not None else f"R{idx}"
+        val_s, consumed, hex_s = _decode_one_value(payload, idx * 2, dtype)
+        span_str = addr_full if consumed == 1 else (
+            f"0x{start_addr + idx:04X}~0x{start_addr + idx + consumed - 1:04X}"
+            if start_addr is not None
+            else f"R{idx}~R{idx + consumed - 1}"
+        )
+        items.append({
+            "reg_idx": idx,
+            "addr_str": span_str,
+            "hex_str": hex_s,
+            "dtype": dtype,
+            "value": val_s,
+            "occupied": False,
+            "rule_key": rk,
+        })
+        if dtype != MODBUS_DATA_TYPES[0] and dtype not in rules.values():
+            summary_parts.append(f"{addr_short}={val_s}")
+        elif rk in rules and dtype != MODBUS_DATA_TYPES[0]:
+            summary_parts.append(f"{addr_short}={val_s}({dtype})")
+        else:
+            summary_parts.append(f"{addr_short}={val_s}")
+        for sub in range(1, consumed):
+            sub_idx = idx + sub
+            if sub_idx >= total_regs:
+                break
+            sub_addr = f"0x{start_addr + sub_idx:04X} ({start_addr + sub_idx})" if start_addr is not None else f"R{sub_idx}"
+            sub_hex = bytes_to_hex(payload[sub_idx * 2 : sub_idx * 2 + 2])
+            items.append({
+                "reg_idx": sub_idx,
+                "addr_str": sub_addr,
+                "hex_str": sub_hex,
+                "dtype": "",
+                "value": f"↑ 已被 {addr_short} ({dtype}) 占用",
+                "occupied": True,
+                "rule_key": _modbus_reg_rule_key(slave, fc, start_addr, sub_idx),
+            })
+        idx += consumed
+
+    return items, ", ".join(summary_parts)
+
+
+
+def parse_modbus_rtu(
+    frame: bytes,
+    direction: str,
+    pending_reqs: Optional[dict[tuple[int, int], tuple[int, int]]] = None,
+) -> Optional[dict]:
+    """
+    解析标准 Modbus RTU 帧（校验 CRC16 低字节在前）。
+    若非有效 Modbus RTU 帧返回 None。
+    """
+    if len(frame) < 4:
+        return None
+    expected_crc = crc16_modbus(frame[:-2]).to_bytes(2, "little")
+    if frame[-2:] != expected_crc:
+        return None
+
+    addr = frame[0]
+    fc = frame[1]
+    raw_hex = bytes_to_hex(frame)
+    pending = pending_reqs if pending_reqs is not None else {}
+
+    # 异常响应帧
+    if (fc & 0x80) and len(frame) == 5:
+        orig_fc = fc & 0x7F
+        exc_code = frame[2]
+        exc_desc = MODBUS_EXC_NAMES.get(exc_code, f"未知异常(0x{exc_code:02X})")
+        fc_desc = MODBUS_FC_NAMES.get(orig_fc, f"0x{orig_fc:02X}")
+        return {
+            "slave": f"{addr} (0x{addr:02X})",
+            "func": f"0x{fc:02X} 异常({fc_desc})",
+            "addr": "—",
+            "value": f"异常码 0x{exc_code:02X}: {exc_desc}",
+            "raw": raw_hex,
+        }
+
+    fc_name = MODBUS_FC_NAMES.get(fc)
+    if fc_name is None:
+        return None
+    func_label = f"0x{fc:02X} {fc_name}"
+    is_req = direction == "TX"
+
+    # 0x01 / 0x02 / 0x03 / 0x04
+    if fc in (0x01, 0x02, 0x03, 0x04):
+        if is_req and len(frame) == 8:
+            start = int.from_bytes(frame[2:4], "big")
+            qty = int.from_bytes(frame[4:6], "big")
+            pending[(addr, fc)] = (start, qty)
+            return {
+                "slave": f"{addr} (0x{addr:02X})",
+                "func": func_label,
+                "addr": f"0x{start:04X} ({start})",
+                "value": f"请求数量: {qty}",
+                "raw": raw_hex,
+            }
+        if len(frame) >= 5:
+            byte_cnt = frame[2]
+            if len(frame) == 3 + byte_cnt + 2:
+                payload = frame[3:-2]
+                req_info = pending.get((addr, fc))
+                start = req_info[0] if req_info else None
+                qty = req_info[1] if req_info else None
+                if fc in (0x03, 0x04) and byte_cnt % 2 == 0:
+                    regs = [
+                        int.from_bytes(payload[i : i + 2], "big")
+                        for i in range(0, byte_cnt, 2)
+                    ]
+                    if start is not None:
+                        addr_str = f"0x{start:04X}~0x{start + len(regs) - 1:04X}" if len(regs) > 1 else f"0x{start:04X} ({start})"
+                        val_str = ", ".join(f"[0x{start + i:04X}]={_format_u16_val(v)}" for i, v in enumerate(regs))
+                    else:
+                        addr_str = f"{len(regs)} 个寄存器"
+                        val_str = ", ".join(f"R{i}={_format_u16_val(v)}" for i, v in enumerate(regs))
+                    return {
+                        "slave": f"{addr} (0x{addr:02X})",
+                        "func": func_label,
+                        "addr": addr_str,
+                        "value": val_str,
+                        "raw": raw_hex,
+                        "meta": {
+                            "direction": direction,
+                            "slave_int": addr,
+                            "fc_int": fc,
+                            "start": start,
+                            "payload": payload,
+                        },
+                    }
+                if fc in (0x01, 0x02):
+                    total_bits = qty if (qty is not None and qty <= byte_cnt * 8) else byte_cnt * 8
+                    bits = [(payload[i // 8] >> (i % 8)) & 1 for i in range(total_bits)]
+                    if start is not None:
+                        addr_str = f"0x{start:04X}~0x{start + len(bits) - 1:04X}" if len(bits) > 1 else f"0x{start:04X} ({start})"
+                        val_str = ", ".join(f"[0x{start + i:04X}]={b}" for i, b in enumerate(bits))
+                    else:
+                        addr_str = f"{len(bits)} 位"
+                        val_str = ", ".join(f"B{i}={b}" for i, b in enumerate(bits))
+                    return {
+                        "slave": f"{addr} (0x{addr:02X})",
+                        "func": func_label,
+                        "addr": addr_str,
+                        "value": val_str,
+                        "raw": raw_hex,
+                    }
+
+    # 0x05 写单个线圈
+    if fc == 0x05 and len(frame) == 8:
+        reg = int.from_bytes(frame[2:4], "big")
+        raw_val = int.from_bytes(frame[4:6], "big")
+        state = "ON (1)" if raw_val == 0xFF00 else ("OFF (0)" if raw_val == 0x0000 else f"0x{raw_val:04X}")
+        return {
+            "slave": f"{addr} (0x{addr:02X})",
+            "func": func_label,
+            "addr": f"0x{reg:04X} ({reg})",
+            "value": state,
+            "raw": raw_hex,
+        }
+
+    # 0x06 写单个寄存器
+    if fc == 0x06 and len(frame) == 8:
+        reg = int.from_bytes(frame[2:4], "big")
+        val = int.from_bytes(frame[4:6], "big")
+        return {
+            "slave": f"{addr} (0x{addr:02X})",
+            "func": func_label,
+            "addr": f"0x{reg:04X} ({reg})",
+            "value": _format_u16_val(val),
+            "raw": raw_hex,
+        }
+
+    # 0x0F 写多个线圈
+    if fc == 0x0F:
+        if len(frame) == 8:
+            start = int.from_bytes(frame[2:4], "big")
+            qty = int.from_bytes(frame[4:6], "big")
+            return {
+                "slave": f"{addr} (0x{addr:02X})",
+                "func": func_label,
+                "addr": f"0x{start:04X} ({start})",
+                "value": f"写入确认，数量: {qty}",
+                "raw": raw_hex,
+            }
+        if len(frame) >= 9:
+            start = int.from_bytes(frame[2:4], "big")
+            qty = int.from_bytes(frame[4:6], "big")
+            byte_cnt = frame[6]
+            if len(frame) == 7 + byte_cnt + 2:
+                payload = frame[7:-2]
+                bits = [(payload[i // 8] >> (i % 8)) & 1 for i in range(min(qty, byte_cnt * 8))]
+                return {
+                    "slave": f"{addr} (0x{addr:02X})",
+                    "func": func_label,
+                    "addr": f"0x{start:04X}~0x{start + len(bits) - 1:04X}" if len(bits) > 1 else f"0x{start:04X} ({start})",
+                    "value": ", ".join(f"[0x{start + i:04X}]={b}" for i, b in enumerate(bits)),
+                    "raw": raw_hex,
+                }
+
+    # 0x10 写多个寄存器
+    if fc == 0x10:
+        if len(frame) == 8:
+            start = int.from_bytes(frame[2:4], "big")
+            qty = int.from_bytes(frame[4:6], "big")
+            return {
+                "slave": f"{addr} (0x{addr:02X})",
+                "func": func_label,
+                "addr": f"0x{start:04X} ({start})",
+                "value": f"写入确认，数量: {qty}",
+                "raw": raw_hex,
+            }
+        if len(frame) >= 9:
+            start = int.from_bytes(frame[2:4], "big")
+            qty = int.from_bytes(frame[4:6], "big")
+            byte_cnt = frame[6]
+            if len(frame) == 7 + byte_cnt + 2 and byte_cnt == qty * 2:
+                payload = frame[7:-2]
+                regs = [int.from_bytes(payload[i : i + 2], "big") for i in range(0, byte_cnt, 2)]
+                return {
+                    "slave": f"{addr} (0x{addr:02X})",
+                    "func": func_label,
+                    "addr": f"0x{start:04X}~0x{start + len(regs) - 1:04X}" if len(regs) > 1 else f"0x{start:04X} ({start})",
+                    "value": ", ".join(f"[0x{start + i:04X}]={_format_u16_val(v)}" for i, v in enumerate(regs)),
+                    "raw": raw_hex,
+                }
+
+    return None
 
 
 def format_timestamp() -> str:
@@ -737,7 +1144,7 @@ def get_mono_font_name() -> str:
 class PySSCOMWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("PySSCOM — 串口 / TCP 调试助手")
+        self.setWindowTitle(f"PySSCOM v{APP_VERSION} — 串口 / TCP 调试助手")
         self.resize(1220, 760)
 
         self.signals = WorkerSignals()
@@ -751,6 +1158,14 @@ class PySSCOMWindow(QMainWindow):
         self._frame_source = ""
         self._loop_cursor = 0
         self._cmd_rows: list[QuickCommandRow] = []
+        self._modbus_pending_reqs: dict[tuple[int, int], tuple[int, int]] = {}
+        self._modbus_reg_dtypes: dict[str, str] = {}
+        self._modbus_detail_active_row: int = -1
+        self._saved_serial_port: str = ""
+        self._last_search_text: str = ""
+        self._find_dialog: Optional[QDialog] = None
+        self._find_input: Optional[QLineEdit] = None
+        self._find_status_lbl: Optional[QLabel] = None
 
         self._frame_timer = QTimer(self)
         self._frame_timer.setSingleShot(True)
@@ -781,37 +1196,37 @@ class PySSCOMWindow(QMainWindow):
         top_box = QGroupBox("连接配置")
         top_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         top_layout = QHBoxLayout(top_box)
-        top_layout.setContentsMargins(10, 14, 10, 10)
+        top_layout.setContentsMargins(10, 8, 10, 6)
         top_layout.setSpacing(10)
 
         self.combo_mode = QComboBox()
         self.combo_mode.addItems(["串口 (Serial)", "TCP Client", "TCP Server"])
-        self.combo_mode.setMinimumWidth(120)
+        self.combo_mode.setFixedWidth(136)
 
         self.btn_toggle_conn = QPushButton("打开串口")
-        self.btn_toggle_conn.setMinimumWidth(116)
-        self.btn_toggle_conn.setFixedHeight(36)
+        self.btn_toggle_conn.setFixedSize(116, 44)
         self.btn_toggle_conn.setStyleSheet(BTN_PRIMARY_STYLE)
 
         self.mode_stack = QStackedWidget()
         self.mode_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.mode_stack.setMinimumHeight(104)
+        self.mode_stack.setMinimumHeight(62)
         self.mode_stack.addWidget(self._build_serial_panel())
         self.mode_stack.addWidget(self._build_tcp_client_panel())
         self.mode_stack.addWidget(self._build_tcp_server_panel())
 
-        mode_col = QVBoxLayout()
-        mode_col.setSpacing(6)
+        mode_widget = QWidget()
+        mode_widget.setFixedWidth(136)
+        mode_col = QVBoxLayout(mode_widget)
+        mode_col.setContentsMargins(0, 0, 0, 0)
+        mode_col.setSpacing(4)
         mode_col.addWidget(QLabel("通信模式:"))
         mode_col.addWidget(self.combo_mode)
-        mode_col.addSpacing(4)
-        mode_col.addWidget(self.btn_toggle_conn)
         mode_col.addStretch(1)
 
         top_layout.setSpacing(14)
-        top_layout.addLayout(mode_col)
-        top_layout.addWidget(self.mode_stack, 0, Qt.AlignmentFlag.AlignTop)
-        top_layout.addStretch(1)
+        top_layout.addWidget(mode_widget, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        top_layout.addWidget(self.mode_stack, 1, Qt.AlignmentFlag.AlignTop)
+        top_layout.addWidget(self.btn_toggle_conn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         root_layout.addWidget(top_box)
 
         # 中部主分割区域：左侧收发，右侧多条发送
@@ -822,7 +1237,15 @@ class PySSCOMWindow(QMainWindow):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(6)
 
-        left_layout.addWidget(self._build_receive_group(), 3)
+        self.rx_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.rx_splitter.addWidget(self._build_receive_group())
+        self.modbus_panel = self._build_modbus_panel()
+        self.modbus_panel.setVisible(False)
+        self.rx_splitter.addWidget(self.modbus_panel)
+        self.rx_splitter.setStretchFactor(0, 1)
+        self.rx_splitter.setStretchFactor(1, 1)
+
+        left_layout.addWidget(self.rx_splitter, 3)
         left_layout.addWidget(self._build_send_group(), 1)
 
         self.quick_cmd_panel = self._build_quick_cmd_panel()
@@ -855,13 +1278,14 @@ class PySSCOMWindow(QMainWindow):
 
     def _build_serial_panel(self) -> QWidget:
         w = QWidget()
-        w.setMinimumHeight(104)
+        w.setMinimumHeight(62)
         layout = QGridLayout(w)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setHorizontalSpacing(8)
-        layout.setVerticalSpacing(8)
+        layout.setVerticalSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
 
-        # 第 1 行：端口选择
+        # 第 1 行：端口选择 + 流控与 DTR/RTS
         row1 = QHBoxLayout()
         row1.setSpacing(6)
         self.combo_port = QComboBox()
@@ -871,9 +1295,21 @@ class PySSCOMWindow(QMainWindow):
         self.btn_refresh_port = QPushButton("刷新")
         self.chk_show_tty = QCheckBox("显示 tty.*")
         self.chk_show_tty.setToolTip("macOS 默认仅显示推荐的 /dev/cu.* 设备")
+        self.combo_flow = QComboBox()
+        self.combo_flow.addItems(["无", "RTS/CTS", "XON/XOFF"])
+        self.combo_flow.setMinimumWidth(104)
+        self.combo_flow.setFixedHeight(28)
+        self.chk_dtr = QCheckBox("DTR")
+        self.chk_rts = QCheckBox("RTS")
         row1.addWidget(self.combo_port)
         row1.addWidget(self.btn_refresh_port)
         row1.addWidget(self.chk_show_tty)
+        row1.addSpacing(10)
+        row1.addWidget(QLabel("流控:"))
+        row1.addWidget(self.combo_flow)
+        row1.addSpacing(4)
+        row1.addWidget(self.chk_dtr)
+        row1.addWidget(self.chk_rts)
         row1.addStretch(1)
         layout.addWidget(QLabel("端口:"), 0, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(row1, 0, 1, 1, 7)
@@ -916,22 +1352,6 @@ class PySSCOMWindow(QMainWindow):
         row2.addStretch(1)
         layout.addWidget(QLabel("波特率:"), 1, 0, Qt.AlignmentFlag.AlignRight)
         layout.addLayout(row2, 1, 1, 1, 7)
-
-        # 第 3 行：流控与 DTR/RTS
-        row3 = QHBoxLayout()
-        row3.setSpacing(12)
-        self.combo_flow = QComboBox()
-        self.combo_flow.addItems(["无", "RTS/CTS", "XON/XOFF"])
-        self.combo_flow.setMinimumWidth(112)
-        self.combo_flow.setFixedHeight(28)
-        self.chk_dtr = QCheckBox("DTR")
-        self.chk_rts = QCheckBox("RTS")
-        row3.addWidget(self.combo_flow)
-        row3.addWidget(self.chk_dtr)
-        row3.addWidget(self.chk_rts)
-        row3.addStretch(1)
-        layout.addWidget(QLabel("流控:"), 2, 0, Qt.AlignmentFlag.AlignRight)
-        layout.addLayout(row3, 2, 1, 1, 7)
 
         return w
 
@@ -1019,11 +1439,6 @@ class PySSCOMWindow(QMainWindow):
 
         bar.addStretch(1)
 
-        self.edit_search = QLineEdit()
-        self.edit_search.setPlaceholderText("搜索关键字...")
-        self.edit_search.setMaximumWidth(140)
-        self.btn_find = QPushButton("查找")
-        self.btn_find.setFixedWidth(48)
         self.chk_auto_log = QCheckBox("自动日志")
         self.chk_auto_log.setChecked(True)
         self.chk_auto_log.setToolTip(f"自动将收发内容按天保存到 {LOG_DIR}/log-YYYY-MM-DD.txt")
@@ -1032,14 +1447,16 @@ class PySSCOMWindow(QMainWindow):
         self.btn_open_log_dir.setToolTip(f"打开日志目录: {LOG_DIR}")
         self.btn_save_log = QPushButton("保存")
         self.btn_save_log.setFixedWidth(48)
+        self.btn_load_today_log = QPushButton("加载")
+        self.btn_load_today_log.setFixedWidth(48)
+        self.btn_load_today_log.setToolTip("加载当天的最近 200 条日志")
         self.btn_clear_rx = QPushButton("清空")
         self.btn_clear_rx.setFixedWidth(48)
 
         bar.addWidget(self.chk_auto_log)
         bar.addWidget(self.btn_open_log_dir)
-        bar.addWidget(self.edit_search)
-        bar.addWidget(self.btn_find)
         bar.addWidget(self.btn_save_log)
+        bar.addWidget(self.btn_load_today_log)
         bar.addWidget(self.btn_clear_rx)
 
         self.txt_rx = QPlainTextEdit()
@@ -1085,9 +1502,13 @@ class PySSCOMWindow(QMainWindow):
         opt_bar.addWidget(self.chk_timed_send)
         opt_bar.addWidget(self.spin_send_interval)
         opt_bar.addStretch(1)
-        self.btn_toggle_quick = QPushButton("隐藏快捷发送")
-        self.btn_toggle_quick.setToolTip("显示或隐藏右侧多条快捷发送面板 (Cmd+E)")
-        opt_bar.addWidget(self.btn_toggle_quick)
+        self.chk_modbus_rtu = QCheckBox("ModbusRTU解析")
+        self.chk_modbus_rtu.setToolTip("勾选后显示解析面板，自动解析标准 Modbus RTU 帧的功能码、寄存器地址与值")
+        opt_bar.addWidget(self.chk_modbus_rtu)
+        self.chk_show_quick = QCheckBox("显示快捷发送")
+        self.chk_show_quick.setChecked(True)
+        self.chk_show_quick.setToolTip("显示或隐藏右侧多条快捷发送面板 (Cmd+E)")
+        opt_bar.addWidget(self.chk_show_quick)
 
         # 第二行：校验 / CRC 附加控制栏（参考 SSCOM）
         ck_bar = QHBoxLayout()
@@ -1146,6 +1567,275 @@ class PySSCOMWindow(QMainWindow):
         layout.addLayout(ck_bar)
         layout.addLayout(input_row, 1)
         return box
+
+    def _build_modbus_panel(self) -> QGroupBox:
+        box = QGroupBox("Modbus RTU 协议解析")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        self.modbus_vsplitter = QSplitter(Qt.Orientation.Vertical)
+
+        # 上栏：保持原有界面不变
+        top_w = QWidget()
+        top_layout = QVBoxLayout(top_w)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(4)
+
+        bar = QHBoxLayout()
+        self.lbl_modbus_count = QLabel("已解析: 0 帧（单击行查看下栏寄存器明细）")
+        self.btn_parse_selected = QPushButton("解析")
+        self.btn_parse_selected.setToolTip("解析接收区选中行的 Modbus RTU 指令")
+        self.btn_clear_modbus = QPushButton("清空解析")
+        bar.addWidget(self.lbl_modbus_count)
+        bar.addStretch(1)
+        bar.addWidget(self.btn_parse_selected)
+        bar.addWidget(self.btn_clear_modbus)
+
+        self.tbl_modbus = QTableWidget(0, 7)
+        self.tbl_modbus.setHorizontalHeaderLabels(["时间", "方向", "从站", "功能码", "寄存器地址", "值 / 解析结果", "原始帧 (HEX)"])
+        self.tbl_modbus.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_modbus.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_modbus.setAlternatingRowColors(True)
+        self.tbl_modbus.verticalHeader().setVisible(False)
+        self.tbl_modbus.setFont(QFont(get_mono_font_name(), 11))
+        hdr = self.tbl_modbus.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+
+        self.tbl_modbus.cellClicked.connect(self._on_modbus_row_clicked)
+
+        top_layout.addLayout(bar)
+        top_layout.addWidget(self.tbl_modbus, 1)
+
+        # 下栏：选中行的逐寄存器数值明细
+        detail_w = QWidget()
+        detail_layout = QVBoxLayout(detail_w)
+        detail_layout.setContentsMargins(0, 2, 0, 0)
+        detail_layout.setSpacing(4)
+
+        self.lbl_modbus_detail = QLabel("寄存器明细：请在上栏点击一条 Modbus RTU 读寄存器 (0x03/0x04) RX 数据行")
+        self.lbl_modbus_detail.setStyleSheet("color: #555;")
+        detail_layout.addWidget(self.lbl_modbus_detail)
+
+        self.tbl_modbus_detail = QTableWidget(0, 4)
+        self.tbl_modbus_detail.setHorizontalHeaderLabels(["寄存器地址", "原始 HEX", "数值类别 (点击切换)", "寄存器值"])
+        self.tbl_modbus_detail.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_modbus_detail.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_modbus_detail.setAlternatingRowColors(True)
+        self.tbl_modbus_detail.verticalHeader().setVisible(False)
+        self.tbl_modbus_detail.setFont(QFont(get_mono_font_name(), 11))
+        dhdr = self.tbl_modbus_detail.horizontalHeader()
+        dhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        dhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        dhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        dhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.tbl_modbus_detail.cellClicked.connect(self._on_modbus_detail_cell_clicked)
+        detail_layout.addWidget(self.tbl_modbus_detail, 1)
+
+        self.modbus_vsplitter.addWidget(top_w)
+        self.modbus_vsplitter.addWidget(detail_w)
+        self.modbus_vsplitter.setStretchFactor(0, 3)
+        self.modbus_vsplitter.setStretchFactor(1, 2)
+        self.modbus_vsplitter.setSizes([280, 190])
+
+        layout.addWidget(self.modbus_vsplitter, 1)
+        return box
+
+    def _set_modbus_panel_visible(self, visible: bool) -> None:
+        self.modbus_panel.setVisible(visible)
+        if self.chk_modbus_rtu.isChecked() != visible:
+            self.chk_modbus_rtu.blockSignals(True)
+            self.chk_modbus_rtu.setChecked(visible)
+            self.chk_modbus_rtu.blockSignals(False)
+        if visible:
+            total = max(self.rx_splitter.width(), 900)
+            self.rx_splitter.setSizes([int(total * 0.45), int(total * 0.55)])
+
+    def _clear_modbus_table(self) -> None:
+        self.tbl_modbus.setRowCount(0)
+        self.tbl_modbus_detail.setRowCount(0)
+        self._modbus_detail_active_row = -1
+        self.lbl_modbus_count.setText("已解析: 0 帧（单击行查看下栏寄存器明细）")
+        self.lbl_modbus_detail.setText("寄存器明细：请在上栏点击一条 Modbus RTU 读寄存器 (0x03/0x04) RX 数据行")
+
+    def _insert_modbus_record(
+        self,
+        parsed: dict,
+        direction: str,
+        timestamp: Optional[str] = None,
+        select_row: bool = False,
+    ) -> int:
+        if "meta" in parsed:
+            meta = parsed["meta"]
+            _, summary = decode_modbus_register_items(
+                meta["payload"],
+                meta.get("start"),
+                meta["slave_int"],
+                meta["fc_int"],
+                self._modbus_reg_dtypes,
+            )
+            parsed["value"] = summary
+        # 限制最大保留 500 行，避免长时间运行占用过多内存
+        if self.tbl_modbus.rowCount() >= 500:
+            self.tbl_modbus.removeRow(0)
+            if self._modbus_detail_active_row > 0:
+                self._modbus_detail_active_row -= 1
+            elif self._modbus_detail_active_row == 0:
+                self._modbus_detail_active_row = -1
+                self.tbl_modbus_detail.setRowCount(0)
+        row = self.tbl_modbus.rowCount()
+        self.tbl_modbus.insertRow(row)
+        values = [
+            timestamp or format_timestamp(),
+            direction,
+            parsed["slave"],
+            parsed["func"],
+            parsed["addr"],
+            parsed["value"],
+            parsed["raw"],
+        ]
+        for col, text in enumerate(values):
+            item = QTableWidgetItem(text)
+            if col == 0 and "meta" in parsed:
+                item.setData(Qt.ItemDataRole.UserRole, parsed["meta"])
+            self.tbl_modbus.setItem(row, col, item)
+        if select_row:
+            self.tbl_modbus.selectRow(row)
+            self.tbl_modbus.scrollToItem(self.tbl_modbus.item(row, 0))
+            self._populate_modbus_detail(row)
+        elif self.chk_autoscroll.isChecked():
+            self.tbl_modbus.scrollToBottom()
+        self.lbl_modbus_count.setText(
+            f"已解析: {self.tbl_modbus.rowCount()} 帧（单击行查看下栏寄存器明细）"
+        )
+        return row
+
+    def _try_append_modbus_record(self, data: bytes, direction: str) -> None:
+        if not self.chk_modbus_rtu.isChecked():
+            return
+        parsed = parse_modbus_rtu(data, direction, self._modbus_pending_reqs)
+        if not parsed:
+            return
+        self._insert_modbus_record(parsed, direction)
+
+    def _parse_selected_rx_line(self) -> None:
+        cursor = self.txt_rx.textCursor()
+        if cursor.hasSelection():
+            raw_text = cursor.selectedText().replace("\u2029", "\n")
+            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        else:
+            line = cursor.block().text().strip()
+            lines = [line] if line else []
+
+        if not lines:
+            self.statusBar().showMessage("请先在接收区选中一行指令", 4000)
+            return
+
+        parsed_count = 0
+        last_error = ""
+        last_parsed: Optional[dict] = None
+        last_dir = "RX"
+
+        for line in lines:
+            try:
+                ts, direction, frame = extract_log_line_frame(line)
+            except ValueError as e:
+                last_error = str(e)
+                continue
+            parsed = parse_modbus_rtu(frame, direction, self._modbus_pending_reqs)
+            if not parsed:
+                last_error = "非有效 Modbus RTU 帧（长度或 CRC 校验未通过）"
+                continue
+            if not self.chk_modbus_rtu.isChecked():
+                self.chk_modbus_rtu.setChecked(True)
+            self._insert_modbus_record(parsed, direction, timestamp=ts, select_row=True)
+            parsed_count += 1
+            last_parsed = parsed
+            last_dir = direction
+
+        if parsed_count == 1 and last_parsed is not None:
+            self.statusBar().showMessage(
+                f"已解析 Modbus RTU 指令 ({last_dir}): {last_parsed['func']}", 5000
+            )
+        elif parsed_count > 1:
+            self.statusBar().showMessage(
+                f"已解析 {parsed_count} / {len(lines)} 条 Modbus RTU 指令", 5000
+            )
+        else:
+            self.statusBar().showMessage(f"解析失败: {last_error}", 5000)
+
+    def _on_modbus_row_clicked(self, row: int, _col: int) -> None:
+        self._populate_modbus_detail(row)
+
+    def _populate_modbus_detail(self, row: int) -> None:
+        self._modbus_detail_active_row = row
+        self.tbl_modbus_detail.setRowCount(0)
+        item0 = self.tbl_modbus.item(row, 0)
+        if not item0:
+            return
+        meta = item0.data(Qt.ItemDataRole.UserRole)
+        if not meta or meta.get("direction") != "RX" or meta.get("fc_int") not in (0x03, 0x04):
+            self.lbl_modbus_detail.setText("寄存器明细：当前选中行不是读寄存器 (0x03/0x04) RX 数据帧")
+            return
+
+        slave = meta["slave_int"]
+        fc = meta["fc_int"]
+        start = meta.get("start")
+        payload: bytes = meta["payload"]
+        start_txt = f"0x{start:04X} ({start})" if start is not None else "未知（无匹配 TX）"
+        self.lbl_modbus_detail.setText(
+            f"寄存器明细：从站 {slave} (0x{slave:02X}) | 功能码 0x{fc:02X} | 起始 {start_txt} | "
+            f"共 {len(payload) // 2} 个寄存器（点击数值类别或寄存器值可切换类型）"
+        )
+
+        items, summary = decode_modbus_register_items(
+            payload, start, slave, fc, self._modbus_reg_dtypes
+        )
+        self.tbl_modbus.setItem(row, 5, QTableWidgetItem(summary))
+
+        for drow, entry in enumerate(items):
+            self.tbl_modbus_detail.insertRow(drow)
+            self.tbl_modbus_detail.setItem(drow, 0, QTableWidgetItem(entry["addr_str"]))
+            self.tbl_modbus_detail.setItem(drow, 1, QTableWidgetItem(entry["hex_str"]))
+            if entry["occupied"]:
+                occ_item = QTableWidgetItem("—")
+                occ_item.setFlags(occ_item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                self.tbl_modbus_detail.setItem(drow, 2, occ_item)
+                val_item = QTableWidgetItem(entry["value"])
+                val_item.setFlags(val_item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                self.tbl_modbus_detail.setItem(drow, 3, val_item)
+            else:
+                combo = QComboBox()
+                combo.addItems(MODBUS_DATA_TYPES)
+                combo.setCurrentText(entry["dtype"])
+                rk = entry["rule_key"]
+                combo.currentTextChanged.connect(
+                    lambda new_t, key=rk, r=row: self._on_modbus_detail_dtype_changed(r, key, new_t)
+                )
+                self.tbl_modbus_detail.setCellWidget(drow, 2, combo)
+                val_item = QTableWidgetItem(entry["value"])
+                val_item.setToolTip("点击此值可切换该寄存器的数值类别")
+                self.tbl_modbus_detail.setItem(drow, 3, val_item)
+
+    def _on_modbus_detail_cell_clicked(self, drow: int, col: int) -> None:
+        if col in (2, 3):
+            w = self.tbl_modbus_detail.cellWidget(drow, 2)
+            if isinstance(w, QComboBox):
+                w.showPopup()
+
+    def _on_modbus_detail_dtype_changed(self, parent_row: int, rule_key: str, new_type: str) -> None:
+        if new_type == MODBUS_DATA_TYPES[0]:
+            self._modbus_reg_dtypes.pop(rule_key, None)
+        else:
+            self._modbus_reg_dtypes[rule_key] = new_type
+        self.statusBar().showMessage(f"已更新寄存器 {rule_key} 数值类别: {new_type}", 3500)
+        QTimer.singleShot(0, lambda: self._populate_modbus_detail(parent_row))
 
     def _build_quick_cmd_panel(self) -> QGroupBox:
         box = QGroupBox("多条快捷发送 (SSCOM 扩展)")
@@ -1221,8 +1911,8 @@ class PySSCOMWindow(QMainWindow):
         edit_menu.addAction(act_refresh)
 
         act_find = QAction("查找接收内容", self)
-        act_find.setShortcut(QKeySequence("Ctrl+F"))
-        act_find.triggered.connect(self.edit_search.setFocus)
+        act_find.setShortcut(QKeySequence.StandardKey.Find)
+        act_find.triggered.connect(self._open_find_dialog)
         edit_menu.addAction(act_find)
 
         act_toggle_quick = QAction("显示/隐藏多条快捷发送", self)
@@ -1244,9 +1934,9 @@ class PySSCOMWindow(QMainWindow):
         self.btn_clear_tx.clicked.connect(self.txt_tx.clear)
         self.btn_clear_rx.clicked.connect(self.txt_rx.clear)
         self.btn_save_log.clicked.connect(self._save_log)
+        self.btn_parse_selected.clicked.connect(self._parse_selected_rx_line)
+        self.btn_load_today_log.clicked.connect(self._load_today_log)
         self.btn_open_log_dir.clicked.connect(self._open_log_dir)
-        self.btn_find.clicked.connect(self._find_next)
-        self.edit_search.returnPressed.connect(self._find_next)
 
         self.btn_append_ck.clicked.connect(self._append_checksum_to_tx)
         self.txt_tx.textChanged.connect(self._update_checksum_preview)
@@ -1263,7 +1953,9 @@ class PySSCOMWindow(QMainWindow):
         self.spin_loop_interval.valueChanged.connect(
             lambda v: self._loop_send_timer.setInterval(v) if self._loop_send_timer.isActive() else None
         )
-        self.btn_toggle_quick.clicked.connect(self._toggle_quick_panel)
+        self.chk_modbus_rtu.toggled.connect(self._set_modbus_panel_visible)
+        self.btn_clear_modbus.clicked.connect(self._clear_modbus_table)
+        self.chk_show_quick.toggled.connect(self._set_quick_panel_visible)
         self.btn_add_cmd.clicked.connect(lambda: self._add_cmd_row(QuickCmd()))
         self.btn_import_cmds.clicked.connect(self._import_commands)
         self.btn_export_cmds.clicked.connect(self._export_commands)
@@ -1300,7 +1992,7 @@ class PySSCOMWindow(QMainWindow):
         self.btn_toggle_conn.setStyleSheet(BTN_DANGER_STYLE if connected else BTN_PRIMARY_STYLE)
 
     def refresh_serial_ports(self) -> None:
-        prev = self.combo_port.currentData()
+        prev = self.combo_port.currentData() or self._saved_serial_port
         self.combo_port.clear()
         ports = list_macos_serial_ports(include_tty=self.chk_show_tty.isChecked())
         for dev, label in ports:
@@ -1309,6 +2001,7 @@ class PySSCOMWindow(QMainWindow):
             idx = self.combo_port.findData(prev)
             if idx >= 0:
                 self.combo_port.setCurrentIndex(idx)
+                self._saved_serial_port = ""
         if not ports:
             self.combo_port.addItem("未检测到串口设备", "")
 
@@ -1444,10 +2137,29 @@ class PySSCOMWindow(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "无法打开日志目录", str(e))
 
+    def _load_today_log(self) -> None:
+        log_path = LOG_DIR / f"log-{datetime.now().strftime('%Y-%m-%d')}.txt"
+        if not log_path.exists():
+            self.statusBar().showMessage(f"当天日志文件不存在: {log_path.name}", 5000)
+            return
+        try:
+            content = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            QMessageBox.warning(self, "无法读取当天日志", str(e))
+            return
+        lines = content.splitlines()
+        recent = lines[-200:]
+        self.txt_rx.setPlainText("\n".join(recent) + ("\n" if recent else ""))
+        if self.chk_autoscroll.isChecked():
+            bar = self.txt_rx.verticalScrollBar()
+            bar.setValue(bar.maximum())
+        self.statusBar().showMessage(f"已加载当天最近 {len(recent)} 条日志 ({log_path.name})", 5000)
+
     def _render_packet(self, data: bytes, direction: str, source: str = "", show_in_ui: bool = True) -> None:
         payload = self._format_payload(data)
         log_src = f"{direction} {source}" if (source and source != "SERIAL") else direction
         self._write_daily_log(f"[{format_timestamp()}] [{log_src}] {payload}")
+        self._try_append_modbus_record(data, direction)
         if not show_in_ui or self.chk_pause.isChecked():
             return
         parts: list[str] = []
@@ -1587,7 +2299,10 @@ class PySSCOMWindow(QMainWindow):
 
     def _set_quick_panel_visible(self, visible: bool) -> None:
         self.quick_cmd_panel.setVisible(visible)
-        self.btn_toggle_quick.setText("隐藏快捷发送" if visible else "显示快捷发送")
+        if self.chk_show_quick.isChecked() != visible:
+            self.chk_show_quick.blockSignals(True)
+            self.chk_show_quick.setChecked(visible)
+            self.chk_show_quick.blockSignals(False)
         if visible:
             total = max(self.main_splitter.width(), 1000)
             self.main_splitter.setSizes([int(total * 0.7), int(total * 0.3)])
@@ -1646,17 +2361,161 @@ class PySSCOMWindow(QMainWindow):
         self._send_quick_cmd(idx)
 
     # ----- 搜索 / 保存 / 计数 -----
-    def _find_next(self) -> None:
-        kw = self.edit_search.text()
+    def _open_find_dialog(self) -> None:
+        if self._find_dialog is None:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("查找接收内容")
+            dlg.setModal(False)
+            dlg.setMinimumWidth(380)
+
+            layout = QVBoxLayout(dlg)
+            layout.setContentsMargins(14, 12, 14, 12)
+            layout.setSpacing(10)
+
+            input_row = QHBoxLayout()
+            input_row.addWidget(QLabel("关键字:"))
+            edit = QLineEdit(dlg)
+            edit.setPlaceholderText("输入要查找的关键字...")
+            input_row.addWidget(edit, 1)
+            layout.addLayout(input_row)
+
+            btn_row = QHBoxLayout()
+            status_lbl = QLabel("", dlg)
+            status_lbl.setStyleSheet("color: #666666;")
+            btn_row.addWidget(status_lbl)
+            btn_row.addStretch(1)
+            btn_prev = QPushButton("查找（上一个）", dlg)
+            btn_next = QPushButton("查找（下一个）", dlg)
+            btn_next.setDefault(True)
+            btn_close = QPushButton("关闭", dlg)
+            btn_row.addWidget(btn_prev)
+            btn_row.addWidget(btn_next)
+            btn_row.addWidget(btn_close)
+            layout.addLayout(btn_row)
+
+            def _do_find(backward: bool) -> None:
+                kw = edit.text()
+                if not kw:
+                    self._clear_search_highlights()
+                    return
+                self._last_search_text = kw
+                self._find_in_rx(kw, backward=backward)
+
+            def _on_text_changed(kw: str) -> None:
+                self._last_search_text = kw
+                if kw:
+                    self._apply_search_highlights(kw, active_range=None)
+                else:
+                    self._clear_search_highlights()
+
+            btn_prev.clicked.connect(lambda: _do_find(True))
+            btn_next.clicked.connect(lambda: _do_find(False))
+            edit.returnPressed.connect(lambda: _do_find(False))
+            edit.textChanged.connect(_on_text_changed)
+            btn_close.clicked.connect(dlg.close)
+            dlg.finished.connect(lambda _res: self._clear_search_highlights())
+
+            self._find_dialog = dlg
+            self._find_input = edit
+            self._find_status_lbl = status_lbl
+
+        if self._find_input is not None:
+            self._find_input.blockSignals(True)
+            self._find_input.setText(self._last_search_text)
+            self._find_input.blockSignals(False)
+            self._find_input.selectAll()
+            if self._last_search_text:
+                self._apply_search_highlights(self._last_search_text, active_range=None)
+            else:
+                self._clear_search_highlights()
+        self._find_dialog.show()
+        self._find_dialog.raise_()
+        self._find_dialog.activateWindow()
+        if self._find_input is not None:
+            self._find_input.setFocus()
+
+    def _clear_search_highlights(self) -> None:
+        self.txt_rx.setExtraSelections([])
+        if self._find_status_lbl is not None:
+            self._find_status_lbl.setText("")
+
+    def _apply_search_highlights(
+        self, kw: str, active_range: Optional[tuple[int, int]] = None
+    ) -> int:
         if not kw:
+            self._clear_search_highlights()
+            return 0
+
+        all_fmt = QTextCharFormat()
+        all_fmt.setBackground(QColor("#FFF3A3"))
+        all_fmt.setForeground(QColor("#222222"))
+
+        active_fmt = QTextCharFormat()
+        active_fmt.setBackground(QColor("#FF7A00"))
+        active_fmt.setForeground(QColor("#FFFFFF"))
+        active_fmt.setFontWeight(QFont.Weight.Bold)
+
+        selections: list[QTextEdit.ExtraSelection] = []
+        doc = self.txt_rx.document()
+        pos = 0
+        total = 0
+        active_idx = 0
+
+        while True:
+            match = doc.find(kw, pos)
+            if match.isNull():
+                break
+            total += 1
+            m_range = (match.selectionStart(), match.selectionEnd())
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = match
+            if active_range is not None and m_range == active_range:
+                sel.format = active_fmt
+                active_idx = total
+            else:
+                sel.format = all_fmt
+            selections.append(sel)
+            next_pos = match.selectionEnd()
+            if next_pos <= pos:
+                break
+            pos = next_pos
+
+        self.txt_rx.setExtraSelections(selections)
+        if self._find_status_lbl is not None:
+            if total == 0:
+                self._find_status_lbl.setText("未找到")
+            elif active_idx > 0:
+                self._find_status_lbl.setText(f"第 {active_idx} / {total} 处")
+            else:
+                self._find_status_lbl.setText(f"共 {total} 处")
+        return total
+
+    def _find_in_rx(self, kw: Optional[str] = None, backward: bool = False) -> None:
+        target = self._last_search_text if kw is None else kw
+        if not target:
+            self._clear_search_highlights()
             return
-        found = self.txt_rx.find(kw)
+        flags = QTextDocument.FindFlag.FindBackward if backward else QTextDocument.FindFlag(0)
+        found = self.txt_rx.find(target, flags)
         if not found:
             cursor = self.txt_rx.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.Start)
+            pos = QTextCursor.MoveOperation.End if backward else QTextCursor.MoveOperation.Start
+            cursor.movePosition(pos)
             self.txt_rx.setTextCursor(cursor)
-            if not self.txt_rx.find(kw):
-                self.statusBar().showMessage(f"未找到关键字: {kw}", 3000)
+            found = self.txt_rx.find(target, flags)
+
+        if found:
+            cur = self.txt_rx.textCursor()
+            self.txt_rx.ensureCursorVisible()
+            self._apply_search_highlights(
+                target, active_range=(cur.selectionStart(), cur.selectionEnd())
+            )
+        else:
+            self._apply_search_highlights(target, active_range=None)
+            self.statusBar().showMessage(f"未找到关键字: {target}", 3000)
+
+    def _find_next(self, kw: Optional[str] = None) -> None:
+        self._find_in_rx(kw, backward=False)
 
     def _save_log(self) -> None:
         default_name = f"sscom_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
@@ -1680,13 +2539,18 @@ class PySSCOMWindow(QMainWindow):
     # ----- 配置持久化 -----
     def _collect_config(self) -> dict:
         return {
+            "window_geometry": self.saveGeometry().toBase64().data().decode("ascii"),
             "mode": self.combo_mode.currentIndex(),
             "baud": self.combo_baud.currentText(),
             "databits": self.combo_databits.currentText(),
             "parity": self.combo_parity.currentText(),
             "stopbits": self.combo_stopbits.currentText(),
             "flow": self.combo_flow.currentText(),
+            "serial_port": self.combo_port.currentData() or "",
+            "dtr": self.chk_dtr.isChecked(),
+            "rts": self.chk_rts.isChecked(),
             "show_tty": self.chk_show_tty.isChecked(),
+            "auto_reconnect": self.chk_auto_reconnect.isChecked(),
             "tcp_host": self.edit_tcp_host.text(),
             "tcp_port": self.spin_tcp_port.value(),
             "srv_ip": self.combo_srv_ip.currentText(),
@@ -1705,6 +2569,8 @@ class PySSCOMWindow(QMainWindow):
             "send_interval": self.spin_send_interval.value(),
             "loop_interval": self.spin_loop_interval.value(),
             "show_quick_panel": self.quick_cmd_panel.isVisible(),
+            "show_modbus_panel": self.chk_modbus_rtu.isChecked(),
+            "modbus_reg_dtypes": dict(self._modbus_reg_dtypes),
             "main_tx": self.txt_tx.toPlainText(),
             "commands": [asdict(r.to_model()) for r in self._cmd_rows],
         }
@@ -1742,13 +2608,23 @@ class PySSCOMWindow(QMainWindow):
             self._apply_commands(self._default_commands())
             return
 
+        geom_b64 = cfg.get("window_geometry", "")
+        if isinstance(geom_b64, str) and geom_b64:
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(geom_b64.encode("ascii")))
+            except Exception:
+                pass
         self.combo_mode.setCurrentIndex(int(cfg.get("mode", 0)))
         self.combo_baud.setCurrentText(str(cfg.get("baud", "115200")))
         self.combo_databits.setCurrentText(str(cfg.get("databits", "8")))
         self.combo_parity.setCurrentText(str(cfg.get("parity", "N (无校验)")))
         self.combo_stopbits.setCurrentText(str(cfg.get("stopbits", "1")))
         self.combo_flow.setCurrentText(str(cfg.get("flow", "无")))
+        self._saved_serial_port = str(cfg.get("serial_port", ""))
+        self.chk_dtr.setChecked(bool(cfg.get("dtr", False)))
+        self.chk_rts.setChecked(bool(cfg.get("rts", False)))
         self.chk_show_tty.setChecked(bool(cfg.get("show_tty", False)))
+        self.chk_auto_reconnect.setChecked(bool(cfg.get("auto_reconnect", False)))
         self.edit_tcp_host.setText(str(cfg.get("tcp_host", "127.0.0.1")))
         self.spin_tcp_port.setValue(int(cfg.get("tcp_port", 8080)))
         self.combo_srv_ip.setCurrentText(str(cfg.get("srv_ip", "0.0.0.0")))
@@ -1768,6 +2644,10 @@ class PySSCOMWindow(QMainWindow):
         self.spin_loop_interval.setValue(int(cfg.get("loop_interval", 1000)))
         self.txt_tx.setPlainText(str(cfg.get("main_tx", "")))
         self._set_quick_panel_visible(bool(cfg.get("show_quick_panel", True)))
+        self._set_modbus_panel_visible(bool(cfg.get("show_modbus_panel", False)))
+        reg_rules = cfg.get("modbus_reg_dtypes")
+        if isinstance(reg_rules, dict):
+            self._modbus_reg_dtypes = {str(k): str(v) for k, v in reg_rules.items() if v in MODBUS_DATA_TYPES}
         cmds = cfg.get("commands") or self._default_commands()
         self._apply_commands(cmds)
 

@@ -15,11 +15,13 @@ MyTool - PyQt6 常用开发小工具集
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 
 from PyQt6.QtCore import QRegularExpression, Qt, QTimer
 from PyQt6.QtGui import (
@@ -251,6 +253,110 @@ class JsonSyntaxHighlighter(QSyntaxHighlighter):
                 self.setFormat(match.capturedStart(), match.capturedLength(), fmt)
 
 
+class _HtmlFormatter(HTMLParser):
+    """轻量 HTML 格式化器，保留标签原文与 script/style 内容。"""
+    BLOCK_TAGS = {"html", "head", "body", "div", "section", "article", "header", "footer", "main", "nav", "form", "ul", "ol", "li", "table", "thead", "tbody", "tr", "h1", "h2", "h3", "p", "pre", "script", "style"}
+    VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: list[str] = []
+        self.depth = 0
+        self.line_start = True
+
+    def _write(self, value: str, indent: bool = False) -> None:
+        if indent and self.line_start:
+            self.parts.append("  " * max(0, self.depth))
+        self.parts.append(value)
+        self.line_start = value.endswith("\n")
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in self.BLOCK_TAGS and not self.line_start:
+            self.parts.append("\n"); self.line_start = True
+        self._write(self.get_starttag_text(), True)
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n"); self.line_start = True
+        if tag not in self.VOID_TAGS:
+            self.depth += 1
+
+    def handle_startendtag(self, tag: str, attrs) -> None:
+        self._write(self.get_starttag_text(), True)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.VOID_TAGS:
+            return
+        self.depth = max(0, self.depth - 1)
+        if tag in self.BLOCK_TAGS and not self.line_start:
+            self.parts.append("\n"); self.line_start = True
+        self._write(f"</{tag}>", True)
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n"); self.line_start = True
+
+    def handle_data(self, data: str) -> None:
+        if not data:
+            return
+        if self.get_starttag_text() is None and self.getpos():
+            pass
+        if data.isspace():
+            if not self.line_start and self.parts and not self.parts[-1].endswith((" ", "\n")):
+                self.parts.append(" ")
+            return
+        self._write(data, not self.line_start and self.parts and self.parts[-1].endswith("\n"))
+
+    def handle_entityref(self, name: str) -> None:
+        self._write(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self._write(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        self._write(f"<!--{data}-->", True)
+
+    def handle_decl(self, decl: str) -> None:
+        self._write(f"<!{decl}>", True)
+
+    def result(self) -> str:
+        return "".join(self.parts).strip() + "\n"
+
+
+class _HtmlMinifier(HTMLParser):
+    """移除标签间多余空白，保留 script/style/pre/textarea 内文。"""
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: list[str] = []
+
+    def minify(self, source: str) -> str:
+        self.feed(source); self.close()
+        return "".join(self.parts).strip()
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        self.parts.append(self.get_starttag_text())
+
+    def handle_startendtag(self, tag: str, attrs) -> None:
+        self.parts.append(self.get_starttag_text())
+
+    def handle_endtag(self, tag: str) -> None:
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if self.cdata_elem:
+            self.parts.append(data)
+        else:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+    def handle_entityref(self, name: str) -> None:
+        self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.parts.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        self.parts.append(f"<!--{data}-->")
+
+    def handle_decl(self, decl: str) -> None:
+        self.parts.append(f"<!{decl}>")
+
+
 class MyToolWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -282,6 +388,7 @@ class MyToolWindow(QMainWindow):
         self.main_tabs = QTabWidget()
         self.main_tabs.addTab(self._build_timestamp_module(), "时间戳转换")
         self.main_tabs.addTab(self._build_json_module(), "JSON 工具")
+        self.main_tabs.addTab(self._build_html_module(), "HTML 工具")
         root_layout.addWidget(self.main_tabs, stretch=1)
 
         self.statusBar().showMessage("就绪 · 默认时区：东八区 (UTC+08:00)")
@@ -712,6 +819,117 @@ class MyToolWindow(QMainWindow):
         else:
             size_str = f"{byte_len} B"
         self.json_stats_label.setText(f"{chars} 字符 · {size_str}")
+
+    # =========================================================================
+    # 模块 3：HTML 工具（格式化 / 最小化 / 简单混淆）
+    # =========================================================================
+
+    def _build_html_module(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+        for title, handler in (("格式化", self._format_html), ("最小化", self._minify_html), ("混淆", self._obfuscate_html)):
+            button = QPushButton(title)
+            button.setObjectName("primaryButton")
+            button.clicked.connect(handler)
+            toolbar.addWidget(button)
+        toolbar.addStretch(1)
+        for title, handler in (("粘贴", self._paste_html), ("复制", lambda: self._copy_text(self.html_editor.toPlainText(), "HTML 内容")), ("清空", self._clear_html)):
+            button = QPushButton(title)
+            button.clicked.connect(handler)
+            toolbar.addWidget(button)
+        layout.addLayout(toolbar)
+
+        self.html_editor = QPlainTextEdit()
+        self.html_editor.setFont(self._mono_font)
+        self.html_editor.setTabStopDistance(28)
+        self.html_editor.setPlaceholderText("粘贴或输入 HTML，点击上方按钮处理…")
+        self.html_editor.textChanged.connect(self._update_html_stats)
+        layout.addWidget(self.html_editor, stretch=1)
+
+        info_row = QHBoxLayout()
+        self.html_status_label = QLabel("输入 HTML 后选择格式化、最小化或混淆")
+        self.html_status_label.setObjectName("metaLabel")
+        info_row.addWidget(self.html_status_label, stretch=1)
+        self.html_stats_label = QLabel("0 字符 · 0 B")
+        self.html_stats_label.setObjectName("mutedText")
+        self.html_stats_label.setFont(self._mono_font)
+        info_row.addWidget(self.html_stats_label)
+        layout.addLayout(info_row)
+        return page
+
+    def _replace_html_editor_text(self, new_text: str) -> None:
+        cursor = self.html_editor.textCursor()
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.insertText(new_text)
+        cursor.endEditBlock()
+        cursor.movePosition(QTextCursor.MoveOperation.Start)
+        self.html_editor.setTextCursor(cursor)
+
+    def _format_html(self) -> None:
+        raw = self.html_editor.toPlainText()
+        if not raw.strip():
+            self.html_status_label.setText("请输入 HTML 内容")
+            return
+        parser = _HtmlFormatter()
+        try:
+            parser.feed(raw)
+            parser.close()
+        except Exception as exc:
+            self.html_status_label.setStyleSheet("color: #d93025;")
+            self.html_status_label.setText(f"HTML 解析失败：{exc}")
+            return
+        self._replace_html_editor_text(parser.result())
+        self.html_status_label.setStyleSheet("color: #1e8e3e;")
+        self.html_status_label.setText("✓ 格式化完成")
+        self.statusBar().showMessage("HTML 已格式化", 2000)
+
+    def _minify_html(self) -> None:
+        raw = self.html_editor.toPlainText()
+        if not raw.strip():
+            self.html_status_label.setText("请输入 HTML 内容")
+            return
+        compact = _HtmlMinifier().minify(raw)
+        saved = len(raw.encode("utf-8")) - len(compact.encode("utf-8"))
+        self._replace_html_editor_text(compact)
+        self.html_status_label.setStyleSheet("color: #1e8e3e;")
+        self.html_status_label.setText(f"✓ 最小化完成（减少 {saved} B）" if saved > 0 else "✓ 最小化完成")
+        self.statusBar().showMessage("HTML 已最小化", 2000)
+
+    def _obfuscate_html(self) -> None:
+        raw = self.html_editor.toPlainText()
+        if not raw.strip():
+            self.html_status_label.setText("请输入 HTML 内容")
+            return
+        encoded = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+        result = "<!doctype html>\n<meta charset=\"utf-8\">\n<script>document.write(decodeURIComponent(escape(atob(\"" + encoded + "\"))));</script>"
+        self._replace_html_editor_text(result)
+        self.html_status_label.setStyleSheet("color: #b7791f;")
+        self.html_status_label.setText("✓ 已混淆：Base64 包装，仅隐藏源码，不是安全加密")
+        self.statusBar().showMessage("HTML 已混淆（Base64）", 2500)
+
+    def _paste_html(self) -> None:
+        clip = QApplication.clipboard()
+        if clip is not None and clip.text():
+            self._replace_html_editor_text(clip.text())
+            self.html_status_label.setStyleSheet("")
+            self.html_status_label.setText("已粘贴，选择处理方式")
+
+    def _clear_html(self) -> None:
+        self.html_editor.clear()
+        self.html_status_label.setStyleSheet("")
+        self.html_status_label.setText("已清空")
+
+    def _update_html_stats(self) -> None:
+        text = self.html_editor.toPlainText()
+        size = len(text.encode("utf-8"))
+        size_str = f"{size / 1024:.2f} KB" if size >= 1024 else f"{size} B"
+        self.html_stats_label.setText(f"{len(text)} 字符 · {size_str}")
 
     # =========================================================================
     # 时间戳转换逻辑与公共方法

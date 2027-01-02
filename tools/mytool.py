@@ -11,13 +11,21 @@ MyTool - PyQt6 常用开发小工具集
    - JSON 格式化（可选缩进、按 Key 排序、保留中文）
    - JSON 最小化（压缩去除空白）
    - 语法高亮、合法性校验与错误行列定位、支持撤销 (Cmd/Ctrl+Z)
+3. HTML 工具
+   - HTML 格式化 / 最小化 / Base64 简单混淆
+4. MacOS工具
+   - 端口占用查询：输入端口号，查看当前系统占用该端口的进程信息
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import shutil
+import signal
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -28,12 +36,14 @@ from PyQt6.QtGui import (
     QColor,
     QFont,
     QFontDatabase,
+    QIntValidator,
     QPalette,
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -41,12 +51,17 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -357,6 +372,131 @@ class _HtmlMinifier(HTMLParser):
         self.parts.append(f"<!{decl}>")
 
 
+def _unescape_lsof(value: str) -> str:
+    """将 lsof 输出中的 \\xHH 转义序列还原为可读文本。"""
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), value)
+
+
+def query_macos_port_processes(
+    port: int,
+    protocol: str = "all",
+    listen_only: bool = False,
+) -> list[dict[str, str]]:
+    """使用 macOS 系统 lsof + ps 查询占用指定端口的进程信息。"""
+    if not (1 <= port <= 65535):
+        raise ValueError("端口号必须在 1 ~ 65535 之间")
+
+    lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
+    if not lsof_bin:
+        raise FileNotFoundError("未找到 lsof 命令（仅支持 macOS / Unix 环境）")
+
+    cmd = [lsof_bin, "-nP", "-F", "pLcfPtTn"]
+    if protocol == "tcp":
+        cmd.append(f"-iTCP:{port}")
+    elif protocol == "udp":
+        cmd.append(f"-iUDP:{port}")
+    else:
+        cmd.append(f"-i:{port}")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    if proc.returncode not in (0, 1) and proc.stderr.strip():
+        raise RuntimeError(proc.stderr.strip())
+
+    raw_rows: list[dict[str, str]] = []
+    cur_pid = ""
+    cur_cmd = ""
+    cur_user = ""
+    cur_fd: dict[str, str] | None = None
+
+    def _flush() -> None:
+        nonlocal cur_fd
+        if cur_fd is not None and (cur_fd["name"] or cur_fd["protocol"]):
+            raw_rows.append(cur_fd)
+        cur_fd = None
+
+    for line in proc.stdout.splitlines():
+        if not line:
+            continue
+        tag, val = line[0], line[1:]
+        if tag == "p":
+            _flush()
+            cur_pid = val
+            cur_cmd = ""
+            cur_user = ""
+        elif tag == "c":
+            cur_cmd = _unescape_lsof(val)
+        elif tag == "L":
+            cur_user = val
+        elif tag == "f":
+            _flush()
+            cur_fd = {
+                "pid": cur_pid,
+                "command": cur_cmd,
+                "user": cur_user,
+                "fd": val,
+                "type": "",
+                "protocol": "",
+                "name": "",
+                "state": "",
+                "full_cmd": "",
+            }
+        elif cur_fd is not None:
+            if tag == "t":
+                cur_fd["type"] = val
+            elif tag == "P":
+                cur_fd["protocol"] = val
+            elif tag == "n":
+                cur_fd["name"] = val
+            elif tag == "T" and val.startswith("ST="):
+                cur_fd["state"] = val[3:]
+    _flush()
+
+    seen: set[tuple[str, str, str, str, str]] = set()
+    records: list[dict[str, str]] = []
+    for row in raw_rows:
+        if listen_only and row["state"].upper() != "LISTEN":
+            continue
+        key = (row["pid"], row["protocol"], row["type"], row["state"], row["name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        records.append(row)
+
+    # 通过 ps 补全完整命令行（若受权限或环境限制则回退到 lsof 进程名）
+    pids = sorted({r["pid"] for r in records if r["pid"].isdigit()}, key=int)
+    pid_to_args: dict[str, str] = {}
+    if pids:
+        ps_bin = shutil.which("ps") or ("/bin/ps" if os.path.exists("/bin/ps") else None)
+        if ps_bin:
+            try:
+                ps_proc = subprocess.run(
+                    [ps_bin, "-p", ",".join(pids), "-o", "pid=,args="],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                for ps_line in ps_proc.stdout.splitlines():
+                    parts = ps_line.strip().split(None, 1)
+                    if len(parts) == 2:
+                        pid_to_args[parts[0]] = parts[1]
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    for row in records:
+        row["full_cmd"] = pid_to_args.get(row["pid"], row["command"])
+
+    records.sort(
+        key=lambda r: (
+            0 if r["state"].upper() == "LISTEN" else 1,
+            int(r["pid"]) if r["pid"].isdigit() else 0,
+            r["protocol"],
+            r["name"],
+        )
+    )
+    return records
+
+
 class MyToolWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -389,6 +529,7 @@ class MyToolWindow(QMainWindow):
         self.main_tabs.addTab(self._build_timestamp_module(), "时间戳转换")
         self.main_tabs.addTab(self._build_json_module(), "JSON 工具")
         self.main_tabs.addTab(self._build_html_module(), "HTML 工具")
+        self.main_tabs.addTab(self._build_macos_module(), "MacOS工具")
         root_layout.addWidget(self.main_tabs, stretch=1)
 
         self.statusBar().showMessage("就绪 · 默认时区：东八区 (UTC+08:00)")
@@ -930,6 +1071,312 @@ class MyToolWindow(QMainWindow):
         size = len(text.encode("utf-8"))
         size_str = f"{size / 1024:.2f} KB" if size >= 1024 else f"{size} B"
         self.html_stats_label.setText(f"{len(text)} 字符 · {size_str}")
+
+    # =========================================================================
+    # 模块 4：MacOS工具（端口占用查询）
+    # =========================================================================
+
+    def _build_macos_module(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        self.macos_tabs = QTabWidget()
+        self.macos_tabs.addTab(self._build_port_check_tab(), "端口占用查询")
+        layout.addWidget(self.macos_tabs, stretch=1)
+        return page
+
+    def _build_port_check_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+
+        toolbar.addWidget(QLabel("端口号:"))
+        self.port_input = QLineEdit()
+        self.port_input.setFont(self._mono_font)
+        self.port_input.setValidator(QIntValidator(1, 65535, self))
+        self.port_input.setPlaceholderText("输入端口号 (1-65535)，如 8080、3000")
+        self.port_input.setClearButtonEnabled(True)
+        self.port_input.returnPressed.connect(self._query_port_usage)
+        toolbar.addWidget(self.port_input, stretch=2)
+
+        self.port_proto_combo = QComboBox()
+        self.port_proto_combo.addItem("全部 (TCP/UDP)", "all")
+        self.port_proto_combo.addItem("仅 TCP", "tcp")
+        self.port_proto_combo.addItem("仅 UDP", "udp")
+        toolbar.addWidget(self.port_proto_combo)
+
+        self.port_listen_only_cb = QCheckBox("仅 LISTEN")
+        toolbar.addWidget(self.port_listen_only_cb)
+
+        btn_query = QPushButton("查询")
+        btn_query.setObjectName("primaryButton")
+        btn_query.clicked.connect(self._query_port_usage)
+        toolbar.addWidget(btn_query)
+
+        btn_copy_result = QPushButton("复制结果")
+        btn_copy_result.clicked.connect(self._copy_port_results)
+        toolbar.addWidget(btn_copy_result)
+
+        btn_copy_sudo = QPushButton("复制 sudo 命令")
+        btn_copy_sudo.clicked.connect(self._copy_port_sudo_cmd)
+        toolbar.addWidget(btn_copy_sudo)
+
+        layout.addLayout(toolbar)
+
+        self.port_table = QTableWidget(0, 8)
+        self.port_table.setHorizontalHeaderLabels(
+            ["进程名", "PID", "用户", "协议", "类型", "状态", "地址 / 连接", "完整命令"]
+        )
+        self.port_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.port_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.port_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.port_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.port_table.customContextMenuRequested.connect(self._show_port_table_context_menu)
+        self.port_table.setAlternatingRowColors(True)
+        self.port_table.setSortingEnabled(True)
+        self.port_table.verticalHeader().setVisible(False)
+        self.port_table.cellDoubleClicked.connect(self._on_port_cell_double_clicked)
+
+        header = self.port_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        self.port_table.setColumnWidth(0, 120)
+        self.port_table.setColumnWidth(1, 70)
+        self.port_table.setColumnWidth(2, 75)
+        self.port_table.setColumnWidth(3, 55)
+        self.port_table.setColumnWidth(4, 55)
+        self.port_table.setColumnWidth(5, 95)
+        self.port_table.setColumnWidth(6, 175)
+        layout.addWidget(self.port_table, stretch=1)
+
+        info_row = QHBoxLayout()
+        self.port_status_label = QLabel("输入端口号后按回车或点击「查询」（双击单元格复制，选中行右键可 Kill）")
+        self.port_status_label.setObjectName("metaLabel")
+        self.port_status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        info_row.addWidget(self.port_status_label, stretch=1)
+
+        self.port_count_label = QLabel("0 条记录 · 0 个进程")
+        self.port_count_label.setObjectName("mutedText")
+        self.port_count_label.setFont(self._mono_font)
+        info_row.addWidget(self.port_count_label)
+        layout.addLayout(info_row)
+
+        return tab
+
+    def _query_port_usage(self) -> None:
+        raw = self.port_input.text().strip()
+        if not raw:
+            self.port_status_label.setStyleSheet("color: #d93025;")
+            self.port_status_label.setText("请输入端口号（1 ~ 65535）")
+            self.port_input.setFocus()
+            return
+
+        try:
+            port = int(raw)
+            if not (1 <= port <= 65535):
+                raise ValueError
+        except ValueError:
+            self.port_status_label.setStyleSheet("color: #d93025;")
+            self.port_status_label.setText("端口号无效，请输入 1 ~ 65535 之间的整数")
+            return
+
+        protocol = str(self.port_proto_combo.currentData())
+        listen_only = self.port_listen_only_cb.isChecked()
+
+        try:
+            records = query_macos_port_processes(port, protocol=protocol, listen_only=listen_only)
+        except Exception as exc:
+            self.port_table.setRowCount(0)
+            self.port_count_label.setText("0 条记录 · 0 个进程")
+            self.port_status_label.setStyleSheet("color: #d93025;")
+            self.port_status_label.setText(f"查询失败：{exc}")
+            return
+
+        self.port_table.setSortingEnabled(False)
+        self.port_table.setRowCount(len(records))
+        for row_idx, rec in enumerate(records):
+            values = [
+                rec["command"],
+                rec["pid"],
+                rec["user"],
+                rec["protocol"],
+                rec["type"],
+                rec["state"],
+                rec["name"],
+                rec["full_cmd"],
+            ]
+            for col_idx, val in enumerate(values):
+                item = QTableWidgetItem(val)
+                if col_idx in (1, 3, 4, 5, 6, 7):
+                    item.setFont(self._mono_font)
+                if col_idx == 1:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if col_idx == 7 and val:
+                    item.setToolTip(val)
+                self.port_table.setItem(row_idx, col_idx, item)
+        self.port_table.setSortingEnabled(True)
+
+        unique_pids = {rec["pid"] for rec in records if rec["pid"]}
+        self.port_count_label.setText(f"{len(records)} 条记录 · {len(unique_pids)} 个进程")
+
+        if records:
+            self.port_status_label.setStyleSheet("color: #1e8e3e;")
+            self.port_status_label.setText(
+                f"✓ 端口 {port} 当前有 {len(unique_pids)} 个进程占用（共 {len(records)} 条连接/监听记录）"
+            )
+            self.statusBar().showMessage(f"端口 {port} 查询完成：{len(unique_pids)} 个进程", 2500)
+        else:
+            self.port_status_label.setStyleSheet("")
+            self.port_status_label.setText(
+                f"未发现当前用户下占用端口 {port} 的进程（系统/root 进程可使用「复制 sudo 命令」在终端查看）"
+            )
+            self.statusBar().showMessage(f"端口 {port} 未发现占用进程", 2500)
+
+    def _on_port_cell_double_clicked(self, row: int, col: int) -> None:
+        item = self.port_table.item(row, col)
+        if item is not None and item.text():
+            header_item = self.port_table.horizontalHeaderItem(col)
+            col_name = header_item.text() if header_item is not None else "单元格"
+            self._copy_text(item.text(), col_name)
+
+    def _copy_port_results(self) -> None:
+        row_count = self.port_table.rowCount()
+        col_count = self.port_table.columnCount()
+        if row_count == 0:
+            self.statusBar().showMessage("当前没有可复制的查询结果", 2000)
+            return
+        headers = [
+            self.port_table.horizontalHeaderItem(c).text()
+            if self.port_table.horizontalHeaderItem(c) is not None
+            else ""
+            for c in range(col_count)
+        ]
+        lines = ["\t".join(headers)]
+        for r in range(row_count):
+            row_vals = [
+                self.port_table.item(r, c).text() if self.port_table.item(r, c) is not None else ""
+                for c in range(col_count)
+            ]
+            lines.append("\t".join(row_vals))
+        self._copy_text("\n".join(lines), "端口占用结果")
+
+    def _selected_port_processes(self) -> list[tuple[int, str]]:
+        """返回当前选中行对应的去重 (pid, 进程名) 列表。"""
+        seen: set[int] = set()
+        targets: list[tuple[int, str]] = []
+        for idx in self.port_table.selectionModel().selectedRows():
+            row = idx.row()
+            pid_item = self.port_table.item(row, 1)
+            cmd_item = self.port_table.item(row, 0)
+            if pid_item is None:
+                continue
+            pid_text = pid_item.text().strip()
+            if not pid_text.isdigit():
+                continue
+            pid = int(pid_text)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            cmd_name = cmd_item.text().strip() if cmd_item is not None else ""
+            targets.append((pid, cmd_name))
+        return targets
+
+    def _show_port_table_context_menu(self, pos) -> None:
+        item = self.port_table.itemAt(pos)
+        if item is None:
+            return
+        # 若右键点在未选中的行上，先选中该行
+        if not self.port_table.selectionModel().isRowSelected(item.row()):
+            self.port_table.selectRow(item.row())
+
+        targets = self._selected_port_processes()
+        if not targets:
+            return
+
+        menu = QMenu(self)
+        if len(targets) == 1:
+            pid, name = targets[0]
+            act_kill = menu.addAction(f"Kill ({name or 'PID'} {pid})")
+            act_force_kill = menu.addAction(f"强制 Kill -9 ({name or 'PID'} {pid})")
+        else:
+            act_kill = menu.addAction(f"Kill 选中的 {len(targets)} 个进程")
+            act_force_kill = menu.addAction(f"强制 Kill -9 选中的 {len(targets)} 个进程")
+        menu.addSeparator()
+        act_copy_pid = menu.addAction("复制 PID")
+
+        chosen = menu.exec(self.port_table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is act_kill:
+            self._kill_selected_port_processes(targets, force=False)
+        elif chosen is act_force_kill:
+            self._kill_selected_port_processes(targets, force=True)
+        elif chosen is act_copy_pid:
+            self._copy_text(" ".join(str(pid) for pid, _ in targets), "PID")
+
+    def _kill_selected_port_processes(self, targets: list[tuple[int, str]], force: bool = False) -> None:
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        action_label = "强制终止 (SIGKILL / -9)" if force else "终止 (SIGTERM)"
+
+        if len(targets) == 1:
+            pid, name = targets[0]
+            msg = f"确定要{action_label}进程 {name} (PID: {pid}) 吗？"
+        else:
+            lines = "\n".join(f"• {name or '未知进程'} (PID: {pid})" for pid, name in targets)
+            msg = f"确定要{action_label}以下 {len(targets)} 个进程吗？\n\n{lines}"
+
+        reply = QMessageBox.question(
+            self,
+            "确认 Kill 进程",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        killed: list[str] = []
+        already_gone: list[str] = []
+        errors: list[str] = []
+
+        for pid, name in targets:
+            label = f"{name}({pid})" if name else str(pid)
+            try:
+                os.kill(pid, sig)
+                killed.append(label)
+            except ProcessLookupError:
+                already_gone.append(label)
+            except PermissionError:
+                errors.append(f"{label}: 权限不足（可尝试 sudo kill {'-9 ' if force else ''}{pid}）")
+            except OSError as exc:
+                errors.append(f"{label}: {exc}")
+
+        if errors:
+            self.port_status_label.setStyleSheet("color: #d93025;")
+            self.port_status_label.setText("Kill 失败：" + "；".join(errors))
+            self.statusBar().showMessage("部分或全部进程 Kill 失败", 3000)
+        else:
+            done = killed + already_gone
+            self.port_status_label.setStyleSheet("color: #1e8e3e;")
+            self.port_status_label.setText(f"✓ 已发送{'强制 ' if force else ''}终止信号：{', '.join(done)}")
+            self.statusBar().showMessage(f"已终止 {len(done)} 个进程", 2500)
+
+        if killed or already_gone:
+            QTimer.singleShot(350, self._query_port_usage)
+
+    def _copy_port_sudo_cmd(self) -> None:
+        raw = self.port_input.text().strip()
+        if raw and raw.isdigit() and 1 <= int(raw) <= 65535:
+            cmd = f"sudo lsof -nP -i :{int(raw)}"
+        else:
+            cmd = "sudo lsof -nP -i :<端口号>"
+        self._copy_text(cmd, "终端查询命令")
 
     # =========================================================================
     # 时间戳转换逻辑与公共方法

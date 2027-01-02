@@ -462,10 +462,52 @@ def query_macos_port_processes(
         seen.add(key)
         records.append(row)
 
-    # 通过 ps 补全完整命令行（若受权限或环境限制则回退到 lsof 进程名）
+    # 统计每个进程的 socket 连接数量，并通过 ps 补全完整命令行
     pids = sorted({r["pid"] for r in records if r["pid"].isdigit()}, key=int)
     pid_to_args: dict[str, str] = {}
+    pid_to_sock_stats: dict[str, dict[str, int]] = {}
     if pids:
+        try:
+            sock_proc = subprocess.run(
+                [lsof_bin, "-nP", "-a", "-p", ",".join(pids), "-i", "-F", "pfPtT"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            s_pid = ""
+            s_has_fd = False
+            s_state = ""
+
+            def _flush_sock() -> None:
+                nonlocal s_has_fd, s_state
+                if s_pid and s_has_fd:
+                    st = pid_to_sock_stats.setdefault(s_pid, {"total": 0, "established": 0, "listen": 0})
+                    st["total"] += 1
+                    upper = s_state.upper()
+                    if upper == "ESTABLISHED":
+                        st["established"] += 1
+                    elif upper == "LISTEN":
+                        st["listen"] += 1
+                s_has_fd = False
+                s_state = ""
+
+            for s_line in sock_proc.stdout.splitlines():
+                if not s_line:
+                    continue
+                stag, sval = s_line[0], s_line[1:]
+                if stag == "p":
+                    _flush_sock()
+                    s_pid = sval
+                elif stag == "f":
+                    _flush_sock()
+                    s_has_fd = True
+                elif stag == "T" and sval.startswith("ST="):
+                    s_state = sval[3:]
+            _flush_sock()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
         ps_bin = shutil.which("ps") or ("/bin/ps" if os.path.exists("/bin/ps") else None)
         if ps_bin:
             try:
@@ -485,6 +527,19 @@ def query_macos_port_processes(
 
     for row in records:
         row["full_cmd"] = pid_to_args.get(row["pid"], row["command"])
+        stats = pid_to_sock_stats.get(row["pid"])
+        if stats is not None:
+            total = stats["total"]
+            est = stats["established"]
+            lis = stats["listen"]
+            other = max(0, total - est - lis)
+            row["conn_count"] = str(total)
+            row["conn_detail"] = (
+                f"该进程网络 Socket 总数: {total}（ESTABLISHED: {est}，LISTEN: {lis}，其他: {other}）"
+            )
+        else:
+            row["conn_count"] = "0"
+            row["conn_detail"] = "未获取到该进程的 Socket 连接统计"
 
     records.sort(
         key=lambda r: (
@@ -1129,9 +1184,9 @@ class MyToolWindow(QMainWindow):
 
         layout.addLayout(toolbar)
 
-        self.port_table = QTableWidget(0, 8)
+        self.port_table = QTableWidget(0, 9)
         self.port_table.setHorizontalHeaderLabels(
-            ["进程名", "PID", "用户", "协议", "类型", "状态", "地址 / 连接", "完整命令"]
+            ["进程名", "PID", "用户", "协议", "类型", "状态", "连接数量", "地址 / 连接", "完整命令"]
         )
         self.port_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.port_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -1152,7 +1207,8 @@ class MyToolWindow(QMainWindow):
         self.port_table.setColumnWidth(3, 55)
         self.port_table.setColumnWidth(4, 55)
         self.port_table.setColumnWidth(5, 95)
-        self.port_table.setColumnWidth(6, 175)
+        self.port_table.setColumnWidth(6, 75)
+        self.port_table.setColumnWidth(7, 175)
         layout.addWidget(self.port_table, stretch=1)
 
         info_row = QHBoxLayout()
@@ -1208,16 +1264,23 @@ class MyToolWindow(QMainWindow):
                 rec["protocol"],
                 rec["type"],
                 rec["state"],
+                rec.get("conn_count", "0"),
                 rec["name"],
                 rec["full_cmd"],
             ]
             for col_idx, val in enumerate(values):
-                item = QTableWidgetItem(val)
-                if col_idx in (1, 3, 4, 5, 6, 7):
+                item = QTableWidgetItem()
+                if col_idx in (1, 6) and val.isdigit():
+                    item.setData(Qt.ItemDataRole.DisplayRole, int(val))
+                else:
+                    item.setText(val)
+                if col_idx in (1, 3, 4, 5, 6, 7, 8):
                     item.setFont(self._mono_font)
-                if col_idx == 1:
+                if col_idx in (1, 6):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                if col_idx == 7 and val:
+                if col_idx == 6 and rec.get("conn_detail"):
+                    item.setToolTip(rec["conn_detail"])
+                if col_idx == 8 and val:
                     item.setToolTip(val)
                 self.port_table.setItem(row_idx, col_idx, item)
         self.port_table.setSortingEnabled(True)
